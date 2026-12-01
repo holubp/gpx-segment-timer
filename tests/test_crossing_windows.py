@@ -15,7 +15,7 @@ import unittest
 def load_geometry():
     source = ast.parse((Path(__file__).resolve().parents[1] / 'gpx-segment-timer.py').read_text())
     names = {'haversine_distance', '_point_to_xy', 'find_line_crossings',
-             'find_line_crossings_in_distance_window', 'compute_line_normal', 'apply_matching_preset'}
+             'find_line_crossings_in_distance_window', 'compute_line_normal', 'shape_endpoint_normal', 'apply_matching_preset'}
     namespace = dict(vars(typing), math=math, bisect=bisect, logging=logging)
     functions = [node for node in source.body if isinstance(node, ast.FunctionDef) and node.name in names]
     exec(compile(ast.Module(body=functions, type_ignores=[]), 'geometry', 'exec'), namespace)

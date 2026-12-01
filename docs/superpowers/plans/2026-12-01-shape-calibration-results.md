@@ -5,6 +5,10 @@ The baseline is `80c950a`. The performance-only snapshot through
 normalized verbose traces across the two real cases and four synthetic
 cases from the manifest.
 
+The same-device performance-only Automotodrom median fell from 50.13
+to 23.72 CPU seconds (three runs per revision). A single private run
+fell from 118.16 to 89.70 CPU seconds. Both used Python FastDTW.
+
 ## Ordered coverage
 
 Maximum checkpoint spacing was 8 m. The required radius below is the
@@ -26,7 +30,8 @@ On the two MX recordings, ordered coverage at 10 m accepted 6 of 13 and
 14 of 32 loose-profile windows. All 6 and 14 normal-widetrack windows
 passed. These are counts of existing candidate labels. A route using a
 combination of shortcuts missing from the reference set can remain
-unrepresented. Passing the checkpoint diagnostic alone does not establish
+unrepresented. Two such recorded laps needed at least 14.06 m and
+14.80 m against their closest ordered reference. Passing the checkpoint diagnostic alone does not establish
 a correct label.
 
 ## Retry trial

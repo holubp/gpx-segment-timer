@@ -26,6 +26,23 @@ class CoverageTests(unittest.TestCase):
         for branches in (b + a, a + a):
             self.assertFalse(ordered_coverage(stations, start + branches + finish, 10.).fits)
 
+    def test_nearby_twin_loops(self):
+        from shape_coverage import ordered_coverage
+
+        def loop(offset):
+            return [(offset * i / 3, 0.) for i in range(1, 4)] + [
+                (offset + 12 * math.sin(i * math.tau / 40),
+                 55 * (1 - math.cos(i * math.tau / 40))) for i in range(1, 41)
+            ] + [(offset * i / 3, 0.) for i in (2, 1, 0)]
+
+        a, b = loop(10.), loop(-10.)
+        approach, exit_path = [(-95., 0.), (0., 0.)], [(95., 0.)]
+        stations = list(enumerate(approach + a + b + exit_path))
+        for sequence in (b + a, a + a):
+            result = ordered_coverage(stations, approach + sequence + exit_path, 10.)
+            self.assertFalse(result.fits)
+            self.assertAlmostEqual(result.required_radius_m, 20., delta=.15)
+
     def test_local_gap(self):
         from shape_coverage import ordered_coverage
 
@@ -46,6 +63,7 @@ class CoverageTests(unittest.TestCase):
             refs = root / 'refs'
             refs.mkdir()
             (refs / 'line.gpx').write_text(gpx([range(0, 201, 5)]))
+            (refs / 'alternate.gpx').write_text(gpx([range(0, 201, 5)]))
             recording = root / 'recorded.gpx'
             recording.write_text(gpx([range(-8, 211, 7)]))
             bundle = root / 'bundle.gpx'
@@ -59,11 +77,13 @@ class CoverageTests(unittest.TestCase):
                                     capture_output=True, text=True, check=True)
             self.assertEqual(report.stdout, baseline.stdout)
             self.assertEqual(export.read_bytes(), expected_gpx)
-            self.assertIn('required_radius_m=0.00', report.stderr)
+            self.assertEqual(report.stderr.count('required_radius_m=0.00'), 2)
             debug = subprocess.run([sys.executable, '-B', str(ROOT / 'tools/debug_match_metrics.py'),
-                                    str(export), '--report-ordered-coverage-m', '10'],
+                                    str(export), '--report-ordered-coverage-m', '10',
+                                    '--ref-segment', str(refs / 'alternate.gpx')],
                                    capture_output=True, text=True, check=True)
-            self.assertIn('required_radius_m=0.00', debug.stdout)
+            self.assertEqual(debug.stdout.count('required_radius_m=0.00'), 2)
+            self.assertEqual(debug.stdout.count('match_distance_m=199.78'), 2)
 
     def test_retry_policy_controls(self):
         from tools.evaluate_shape_recovery import generated_cases, evaluate, resample_timed_path

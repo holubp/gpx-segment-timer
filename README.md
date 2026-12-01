@@ -503,3 +503,7 @@ The local DTW threshold applies during candidate discovery. Set
 `--enforce-final-dtw-window` to also apply it after crossing refinement.
 This extra gate is off by default. Check the final score in the verbose
 trace before enabling it with a tight threshold.
+
+When the debug coverage report is enabled, alternate-reference metrics use
+the same exported event interval. For other debug runs with the original
+recording, window extension stays within its GPX track segment.

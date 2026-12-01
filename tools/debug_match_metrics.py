@@ -118,8 +118,8 @@ def _compute_crossings(mod: Any,
         return None, None, [], []
     ref_start = (ref_points[0]["lat"], ref_points[0]["lon"])
     ref_end = (ref_points[-1]["lat"], ref_points[-1]["lon"])
-    start_normal, start_lat_scale = mod.compute_line_normal(ref_start, (ref_points[1]["lat"], ref_points[1]["lon"]))
-    end_normal, end_lat_scale = mod.compute_line_normal(ref_end, (ref_points[-2]["lat"], ref_points[-2]["lon"]))
+    start_normal, start_lat_scale = mod.shape_endpoint_normal(ref_points, False)
+    end_normal, end_lat_scale = mod.shape_endpoint_normal(ref_points, True)
     line_half_len = max(0.0, line_length_m / 2.0) if line_length_m > 0 else None
     edge_window = max(1, min(edge_window_pts, len(points) - 1))
     s_lo = 0
@@ -163,8 +163,8 @@ def _find_min_window_for_crossings(mod: Any,
         return base_start, base_end, 0, 0
     ref_start = (ref_points[0]["lat"], ref_points[0]["lon"])
     ref_end = (ref_points[-1]["lat"], ref_points[-1]["lon"])
-    start_normal, start_lat_scale = mod.compute_line_normal(ref_start, (ref_points[1]["lat"], ref_points[1]["lon"]))
-    end_normal, end_lat_scale = mod.compute_line_normal(ref_end, (ref_points[-2]["lat"], ref_points[-2]["lon"]))
+    start_normal, start_lat_scale = mod.shape_endpoint_normal(ref_points, False)
+    end_normal, end_lat_scale = mod.shape_endpoint_normal(ref_points, True)
     line_half_len = max(0.0, line_length_m / 2.0) if line_length_m > 0 else None
 
     def has_start_cross(start_idx: int) -> bool:
@@ -654,22 +654,27 @@ def main() -> None:
     recorded_points: Optional[List[Dict[str, Any]]] = None
     recorded_window_base: Optional[Tuple[int, int]] = None
     recorded_window_max_extra = 0
+    recorded_offset = 0
     if args.recorded_gpx:
-        recorded_points = mod.load_gpx_points(args.recorded_gpx)
-        if recorded_points:
-            if log_metrics.get("seg_indices"):
-                seg_start_str, seg_end_str = log_metrics["seg_indices"].split("-", 1)
-                seg_start = int(seg_start_str)
-                seg_end = int(seg_end_str)
-                extra_pts = max(0, int(args.extend_window_pts))
+        recording = mod.read_gpx(args.recorded_gpx)
+        if log_metrics.get("seg_indices"):
+            start, end = map(int, log_metrics["seg_indices"].split("-", 1))
+            containing_part = next(((lo, hi) for lo, hi in mod.recorded_parts(recording)
+                                    if lo <= start < end <= hi), None)
+            if containing_part:
+                recorded_offset, stop = containing_part
+                recorded_points = mod._flatten_track_points_from_gpx(recording)[recorded_offset:stop]
+                recorded_window_base = start - recorded_offset, end - recorded_offset
+                recorded_window_max_extra = max(0, args.extend_window_pts)
                 if args.extend_window_s > 0:
-                    median_dt = mod.compute_median_time_step(recorded_points) or 0.0
+                    median_dt = mod.compute_median_time_step(recorded_points) or 0.
                     if median_dt > 0:
-                        extra_pts = max(extra_pts, int(round(args.extend_window_s / median_dt)))
-                recorded_window_base = (seg_start, seg_end)
-                recorded_window_max_extra = extra_pts
+                        recorded_window_max_extra = max(
+                            recorded_window_max_extra, round(args.extend_window_s / median_dt))
             else:
-                print("Recorded GPX provided but no seg_indices in log metrics; skipping recorded window.")
+                print("Reported match indices are outside a single recorded GPX segment.")
+        else:
+            print("Recorded GPX provided but no seg_indices in log metrics; skipping recorded window.")
 
     clipped_points, coverage_label = _event_clipped_points(tracks, match_points)
     base_metrics = _compute_metrics(
@@ -689,9 +694,10 @@ def main() -> None:
         if not extra_ref:
             print(f"\nReference override ({ref_path}): no points loaded")
             continue
-        override_match_points = match_points
-        override_label = f"Reference override ({os.path.basename(ref_path)}):"
-        if recorded_points is not None and recorded_window_base is not None:
+        override_match_points = clipped_points
+        override_label = f"Reference override ({os.path.basename(ref_path)}, {coverage_label}):"
+        if (recorded_points is not None and recorded_window_base is not None
+                and args.report_ordered_coverage_m is None):
             base_start, base_end = recorded_window_base
             window_start = base_start
             window_end = base_end
@@ -711,7 +717,8 @@ def main() -> None:
                 override_match_points = recorded_points[window_start:window_end]
                 override_label = (
                     f"Reference override ({os.path.basename(ref_path)}) using recorded window "
-                    f"{window_start}-{window_end} (extra start {start_extra}, end {end_extra}):"
+                    f"{window_start + recorded_offset}-{window_end + recorded_offset} "
+                    f"(extra start {start_extra}, end {end_extra}):"
                 )
         metrics = _compute_metrics(
             mod,

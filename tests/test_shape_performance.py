@@ -41,3 +41,26 @@ class ShapePerformanceTests(unittest.TestCase):
                 patch.object(timer, 'build_centered_xy', wraps=timer.build_centered_xy) as centered:
             timer.main()
         self.assertEqual(centered.call_count, 0)
+
+    def test_one_index_per_reference_in_multipart_recording(self):
+        import sys
+        import tempfile
+        from unittest.mock import patch
+        from test_shape_boundaries import gpx
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            refs = root / 'refs'
+            refs.mkdir()
+            line = range(0, 101, 5)
+            (refs / 'line.gpx').write_text(gpx([line]))
+            recorded = root / 'recorded.gpx'
+            recorded.write_text(gpx([line, line]))
+            argv = ['timer', '-r', str(recorded), '-f', str(refs),
+                    '--final-xtrack-max-m', '1']
+            with patch.object(sys, 'argv', argv), \
+                    patch.object(timer, 'PolylineIndex', wraps=timer.PolylineIndex) as index, \
+                    patch.object(timer, 'output_results') as output:
+                timer.main()
+            self.assertEqual(len(output.call_args.args[0]), 2)
+            self.assertEqual(index.call_count, 1)
