@@ -128,6 +128,16 @@
 - When adjusting matching logic, update expected results and verify DTW thresholds (or other thresholds if other methods are introduced) and endpoint deviations remain reasonable.
 
 
+## Secure Development
+
+- Treat recorded and reference GPX files, marker names, filenames and imported debug logs as untrusted input. Trace each new use from the reader to the operation it controls. Keep file contents as data and use argument lists with `shell=False` when invoking external tools.
+- Use an XML parser configuration that disables DTD processing, entity expansion and external resource resolution. Check the behavior of each supported parser backend. Reading a GPX file must never require fetching a URL or reading a file named inside the XML. Use an XML serializer for exported names and descriptions.
+- Validate coordinates, counts and thresholds before allocating comparison arrays or starting DTW. Check finite values, geographic ranges and documented option sentinels explicitly. Bound input-driven expansion of candidates and diagnostic exports. If a limit is reached, report it clearly so a partial analysis cannot be mistaken for a complete result.
+- Honor output paths explicitly chosen on the command line. When deriving additional filenames from segment or trap names, produce a single safe path component and keep the write inside the selected output directory, including when symlinks are present. Handle derived-name collisions without overwriting an unrelated file. Use securely created temporary files for partial writes.
+- Encode text for its destination. Write untrusted labels as literal text cells in XLSX and neutralize formula-like text fields in spreadsheet-facing CSV, including after leading whitespace. CSV quoting alone does not prevent formula evaluation. Preserve numeric distances and times as numbers. Escape control characters in names printed to terminals or logs.
+- Keep processing local by default. Use synthetic coordinates in public security regressions and keep credentials, private recordings and their derived traces out of published artifacts. When adding or upgrading a dependency, verify its source and review advisories relevant to the versions and features used.
+- For changes to a parser, exporter or command invocation, test the security boundary through the affected entry point. Use a harmless fixture and assert the observable result, such as a label stored as text or an outside file left untouched. Include a valid-input control and record the checks performed in the change review.
+
 ## Data Privacy
 - Treat GPX files as sensitive location data; avoid committing personal tracks to the repository.
 - If sharing outputs, scrub filenames or coordinates as needed and prefer small, anonymized samples.
