@@ -480,3 +480,8 @@ boundary. GPX exports include the original points that bracket each crossing.
 
 Shape matching stays within each recorded GPX track segment. Unmatched exports
 also split at track segment boundaries.
+
+Shape discovery can use an interpolated crossing between two sparse fixes.
+When several crossings are plausible, direction and local shape help select a
+forward pair. The optional single-passage check applies to references with
+separate endpoint buffers and no self-intersections or required re-entries.

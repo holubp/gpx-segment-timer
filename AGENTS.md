@@ -154,3 +154,6 @@
 - Measure shape-mode distance and duration between the chosen crossing events.
   Use the selected sample for each missing crossing. Keep the original crossing
   brackets in the GPX export. Recalculate metrics whenever fallback changes the interval.
+- Include the recording's terminal sample in shape discovery. A finite line
+  crossing may seed discovery between sparse fixes. Compare ambiguous crossings
+  in forward order. Apply single passage only to eligible references.

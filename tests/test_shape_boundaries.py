@@ -50,3 +50,31 @@ class ShapeBoundaryTests(unittest.TestCase):
         self.assertEqual([int(v) for v in shifted[2:8]],
                          [int(v) + 2 for v in standalone[2:8]])
         self.assertEqual(shifted[8:], standalone[8:])
+
+    def test_terminal_sample_is_a_candidate(self):
+        points = list(range(0, 201, 40))
+        rows = match([points], points)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows, match([[*points, 240]], points))
+
+    def test_sparse_crossings_between_outside_samples(self):
+        rows = match([[-20, 20, 100, 180, 220]])
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0][3], '199.78')
+
+    def test_prefer_forward_crossings(self):
+        from test_shape_performance import timer
+
+        points = [{'lat': 0., 'lon': x / 111320} for x in (-5, 5, -5, 5)]
+        crossings = timer.find_line_crossings(points, (0., 0.), (1., 0.), 0, 4, 0., 4.)
+        chosen = timer.prefer_forward_crossings(points, crossings, (0., 0.), (1., 0.), 0.)
+        self.assertEqual([event['idx0'] for event in chosen], [0, 2])
+
+    def test_single_passage_eligibility(self):
+        from test_shape_performance import timer
+
+        def points(xs):
+            return [{'lat': 0., 'lon': x / 111320} for x in xs]
+
+        self.assertTrue(timer.single_passage_eligible(points(range(0, 201, 5)), 20., .1))
+        self.assertFalse(timer.single_passage_eligible(points([0, 100, 0, 100, 200]), 20., .1))
