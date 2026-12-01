@@ -473,3 +473,7 @@ GNU GPL v3
 ## Author
 
 Petr Holub
+
+Shape-mode distance is measured between the selected start and finish events.
+If a crossing is unavailable, the corresponding selected sample supplies the
+boundary. GPX exports include the original points that bracket each crossing.

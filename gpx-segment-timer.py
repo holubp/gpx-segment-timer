@@ -34,6 +34,7 @@ import datetime
 import csv
 import logging
 import bisect
+from collections import namedtuple
 from typing import List, Tuple, Dict, Optional, Any
 import re
 
@@ -839,6 +840,43 @@ def crossing_distance_along_track(points: List[Dict[str, Any]], cumulative: List
     fraction = (0.0 if edge_m == 0 else min(1.0, haversine_distance(
         (a['lat'], a['lon']), (crossing['lat'], crossing['lon'])) / edge_m))
     return cumulative[first] + fraction * (cumulative[last] - cumulative[first])
+
+
+ShapeInterval = namedtuple("ShapeInterval", "start_position finish_position start_m finish_m start_time finish_time start end")
+
+
+def shape_interval(points, cumulative, start, end, start_cross, finish_cross):
+    """Resolve crossing events and raw export brackets for a forward interval."""
+    def boundary(index, event):
+        if event is None:
+            return float(index), cumulative[index], points[index].get("time")
+        left, right = event["idx0"], event["idx1"]
+        fraction = event.get("fraction", 0.0)
+        return (left + fraction * (right - left),
+                cumulative[left] + fraction * (cumulative[right] - cumulative[left]),
+                event.get("time"))
+
+    a, da, ta = boundary(start, start_cross)
+    b, db, tb = boundary(end - 1, finish_cross)
+    if a >= b or da >= db:
+        return None
+    return ShapeInterval(a, b, da, db, ta, tb,
+                         start_cross["idx0"] if start_cross else start,
+                         finish_cross["idx1"] + 1 if finish_cross else end)
+
+
+def shape_interval_points(points, interval):
+    """Clip the original polyline at the two fractional crossing positions."""
+    def sample(position):
+        left = math.floor(position)
+        fraction = position - left
+        if not fraction:
+            return points[left]
+        a, b = points[left:left + 2]
+        return {key: a[key] + fraction * (b[key] - a[key]) for key in ("lat", "lon")}
+
+    a, b = interval.start_position, interval.finish_position
+    return [sample(a), *points[math.floor(a) + 1:math.ceil(b)], sample(b)]
 
 
 def distance_window_bounds(cumulative: List[float], center_idx: int,
@@ -1654,7 +1692,7 @@ def refine_boundaries_iteratively(recorded_points: List[Dict[str, Any]],
     Refine boundaries within independent meter windows on original samples.
     
     The cost is:
-      cost(i, j) = |(rec_cum_dists[min(j, len(rec_cum_dists) - 1)] - rec_cum_dists[i]) - ref_total_distance| +
+      cost(i, j) = |(rec_cum_dists[j - 1] - rec_cum_dists[i]) - ref_total_distance| +
                    penalty_weight * (
                        haversine_distance((recorded_points[i]['lat'], recorded_points[i]['lon']), ref_start_coord) +
                        haversine_distance((recorded_points[j-1]['lat'], recorded_points[j-1]['lon']), ref_end_coord)
@@ -1663,7 +1701,7 @@ def refine_boundaries_iteratively(recorded_points: List[Dict[str, Any]],
     """
     best_i = initial_start
     best_j = initial_end
-    candidate_distance = rec_cum_dists[min(initial_end, len(rec_cum_dists) - 1)] - rec_cum_dists[initial_start]
+    candidate_distance = rec_cum_dists[initial_end - 1] - rec_cum_dists[initial_start]
     best_cost = abs(candidate_distance - ref_total_distance) + penalty_weight * (
         haversine_distance((recorded_points[initial_start]['lat'], recorded_points[initial_start]['lon']), ref_start_coord) +
         haversine_distance((recorded_points[initial_end-1]['lat'], recorded_points[initial_end-1]['lon']), ref_end_coord)
@@ -1684,7 +1722,7 @@ def refine_boundaries_iteratively(recorded_points: List[Dict[str, Any]],
         for j in range(j_min, j_max + 1):
             if j <= i + 1:
                 continue
-            seg_distance = rec_cum_dists[min(j, len(rec_cum_dists) - 1)] - rec_cum_dists[i]
+            seg_distance = rec_cum_dists[j - 1] - rec_cum_dists[i]
             cost = abs(seg_distance - ref_total_distance) + penalty_weight * (start_distances[i] + end_distances[j])
             if cost < best_cost:
                 best_cost = cost
@@ -2888,20 +2926,6 @@ def main() -> None:
                     final_start, final_end = orig_start, orig_end
                     used_fallback = True
 
-            detected_distance = rec_cum_dists[min(final_end, len(rec_cum_dists) - 1)] - rec_cum_dists[final_start]
-            if detected_distance <= 0 and not used_fallback:
-                logging.warning("Refinement produced non-positive length for '%s'; falling back to original candidate [%d,%d).", seg_filename, orig_start, orig_end)
-                final_start, final_end = orig_start, orig_end
-                detected_distance = rec_cum_dists[min(final_end, len(rec_cum_dists) - 1)] - rec_cum_dists[final_start]
-                used_fallback = True
-            if final_end <= final_start:
-                logging.warning("Rejected match for '%s': end index (%d) <= start index (%d).", seg_filename, final_end, final_start)
-                logging.info("Rejected DTW winner for '%s' at [%d,%d): end<=start.", seg_filename, final_start, final_end)
-                continue
-            if detected_distance <= 0:
-                logging.warning("Rejected match for '%s': non-positive detected distance %.2f m.", seg_filename, detected_distance)
-                logging.info("Rejected DTW winner for '%s' at [%d,%d): non-positive length.", seg_filename, final_start, final_end)
-                continue
             def compute_crossings_and_diffs(start_idx: int, end_idx: int) -> Tuple[Tuple[float, float], Tuple[float, float], float, float, Optional[Dict[str, Any]], Optional[Dict[str, Any]]]:
                 def capped_crossings(points, anchor, normal, left, right, scale, half_len, center):
                     return find_line_crossings_in_distance_window(
@@ -3177,47 +3201,33 @@ def main() -> None:
                 used_fallback = True
                 logging.info("Restored original DTW candidate for '%s' at [%d,%d): additional crossing retained within configured caps.",
                              seg_filename, final_start, final_end)
-            detected_start_coords, detected_end_coords, start_diff, end_diff, start_crossing, end_crossing = crossing_metrics
-            if start_crossing and start_crossing["idx0"] is not None:
-                adj_start = max(0, start_crossing["idx0"])
-            else:
-                adj_start = final_start
-            if end_crossing and end_crossing["idx1"] is not None:
-                adj_end = min(len(recorded_points), end_crossing["idx1"] + 1)
-            else:
-                adj_end = final_end
-            if adj_end > adj_start:
-                final_start = adj_start
-                final_end = adj_end
-                detected_distance = rec_cum_dists[min(final_end, len(rec_cum_dists) - 1)] - rec_cum_dists[final_start]
+            def evaluate_interval(window, metrics):
+                _, _, start_diff, end_diff, start_crossing, end_crossing = metrics
+                interval = shape_interval(recorded_points, rec_cum_dists, *window, start_crossing, end_crossing)
+                if interval is None:
+                    return None, "invalid boundary interval"
+                ratio = (interval.finish_m - interval.start_m) / ref_distance if ref_distance > 0 else math.inf
+                if args.min_length_ratio > 0 and ratio < args.min_length_ratio:
+                    return None, f"length ratio {ratio:.3f} below min {args.min_length_ratio:.3f}"
+                aligned = max(start_diff, end_diff) <= args.bbox_margin
+                if not args.allow_length_mismatch and not aligned and abs(ratio - 1.0) > args.candidate_margin:
+                    return None, f"length ratio {ratio:.3f} outside candidate margin"
+                if not aligned and not args.skip_endpoint_checks:
+                    return None, "endpoint deviation"
+                return interval, None
 
-            length_ratio = detected_distance / ref_distance if ref_distance > 0 else float('inf')
-            min_ratio = 1.0 - args.candidate_margin
-            max_ratio = 1.0 + args.candidate_margin
-            if args.min_length_ratio > 0 and length_ratio < args.min_length_ratio:
-                logging.warning("Rejected match for '%s': length ratio %.3f below min %.3f (detected %.2f m vs ref %.2f m).",
-                                seg_filename, length_ratio, args.min_length_ratio, detected_distance, ref_distance)
-                logging.info("Rejected DTW winner for '%s' at [%d,%d): length ratio %.3f below min %.3f.",
-                             seg_filename, final_start, final_end, length_ratio, args.min_length_ratio)
+            interval, reason = evaluate_interval(selected_window, crossing_metrics)
+            if interval is None and selected_window != (orig_start, orig_end):
+                selected_window = orig_start, orig_end
+                crossing_metrics = compute_crossings_and_diffs(*selected_window)
+                interval, reason = evaluate_interval(selected_window, crossing_metrics)
+            if interval is None:
+                logging.info("Rejected DTW winner for '%s' at [%d,%d): %s.",
+                             seg_filename, *selected_window, reason)
                 continue
-            if not args.allow_length_mismatch and not (min_ratio <= length_ratio <= max_ratio):
-                if start_diff <= args.bbox_margin and end_diff <= args.bbox_margin:
-                    logging.warning("Length mismatch tolerated for '%s' due to endpoint alignment (ratio %.3f).",
-                                    seg_filename, length_ratio)
-                else:
-                    if not used_fallback:
-                        logging.warning("Refined match violates length window; falling back to original candidate [%d,%d).", orig_start, orig_end)
-                        final_start, final_end = orig_start, orig_end
-                        detected_distance = rec_cum_dists[min(final_end, len(rec_cum_dists) - 1)] - rec_cum_dists[final_start]
-                        detected_start_coords, detected_end_coords, start_diff, end_diff, start_crossing, end_crossing = compute_crossings_and_diffs(final_start, final_end)
-                        length_ratio = detected_distance / ref_distance if ref_distance > 0 else float('inf')
-                        used_fallback = True
-                    if not (min_ratio <= length_ratio <= max_ratio) and (start_diff > args.bbox_margin or end_diff > args.bbox_margin):
-                        logging.warning("Rejected match for '%s': length ratio %.3f outside [%.3f, %.3f] (detected %.2f m vs ref %.2f m).",
-                                        seg_filename, length_ratio, min_ratio, max_ratio, detected_distance, ref_distance)
-                        logging.info("Rejected DTW winner for '%s' at [%d,%d): length ratio %.3f outside [%.3f, %.3f].",
-                                     seg_filename, final_start, final_end, length_ratio, min_ratio, max_ratio)
-                        continue
+            _, _, start_diff, end_diff, start_crossing, end_crossing = crossing_metrics
+            final_start, final_end = interval.start, interval.end
+            detected_distance = interval.finish_m - interval.start_m
             logging.info("Detected start for '%s' is %.2f m from ref start (limit: %.2f m).",
                          seg_filename, start_diff, args.bbox_margin)
             logging.info("Detected end for '%s' is %.2f m from ref end (limit: %.2f m).",
@@ -3250,29 +3260,6 @@ def main() -> None:
                     e_t1 = recorded_points[e_idx1].get("time")
                     logging.info("Finish interpolation for '%s': idx0=%d time0=%s idx1=%d time1=%s interp_time=%s",
                                  seg_filename, e_idx0, e_t0, e_idx1, e_t1, end_crossing.get("time"))
-            if (start_diff > args.bbox_margin or end_diff > args.bbox_margin) and not args.skip_endpoint_checks:
-                if not used_fallback:
-                    logging.warning("Refined boundaries deviate; falling back to original candidate [%d,%d).", orig_start, orig_end)
-                    final_start, final_end = orig_start, orig_end
-                    detected_start_coords, detected_end_coords, start_diff, end_diff, start_crossing, end_crossing = compute_crossings_and_diffs(final_start, final_end)
-                    used_fallback = True
-                if (start_diff > args.bbox_margin or end_diff > args.bbox_margin) and not args.skip_endpoint_checks:
-                    if args.single_passage:
-                        ok = enforce_single_passage(recorded_points, final_start, final_end,
-                                                  ref_start_coords, ref_end_coords,
-                                                  radius_m=args.passage_radius,
-                                                  edge_frac=args.passage_edge_frac)
-                        if not ok:
-                            logging.warning("Rejected match for '%s' by single-passage check (radius=%.1f m, edge_frac=%.2f).",
-                                            seg_filename, args.passage_radius, args.passage_edge_frac)
-                            logging.info("Rejected DTW winner for '%s' at [%d,%d): single-passage check failed.",
-                                         seg_filename, final_start, final_end)
-                            continue
-                    logging.warning("Detected boundaries for '%s' deviate: start_diff=%.2f m, end_diff=%.2f m (limit: %.2f m).",
-                                    seg_filename, start_diff, end_diff, args.bbox_margin)
-                    logging.info("Rejected DTW winner for '%s' at [%d,%d): endpoint deviation.",
-                                 seg_filename, final_start, final_end)
-                    continue
             if args.final_xtrack_p95_m > 0 or args.final_xtrack_max_m > 0:
                 p95, xmax = compute_xtrack_stats(
                     recorded_points, ref_points, lat_scale_ref, final_start, final_end,
@@ -3294,10 +3281,10 @@ def main() -> None:
                                      seg_filename, final_start, final_end)
                         continue
             time_seconds = None
-            if start_crossing and end_crossing and start_crossing.get("time") and end_crossing.get("time"):
-                time_seconds = (end_crossing["time"] - start_crossing["time"]).total_seconds()
-            if time_seconds is None:
-                time_seconds = measure_segment_time(recorded_points, final_start, final_end)
+            if interval.start_time is not None and interval.finish_time is not None:
+                time_seconds = (interval.finish_time - interval.start_time).total_seconds()
+                if time_seconds < 0:
+                    time_seconds = None
             time_str = str(datetime.timedelta(seconds=int(time_seconds))) if time_seconds is not None else "N/A"
             for (prev_s, prev_e) in accepted_windows:
                 overlap = max(0, min(final_end, prev_e) - max(final_start, prev_s))

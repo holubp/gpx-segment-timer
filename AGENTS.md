@@ -148,3 +148,9 @@
 ## Configuration & Data Tips
 - GPX inputs can contain multiple tracks/segments; the script flattens them into point lists.
 - Use `--dump-candidates-gpx` to debug candidate selection and `--export-gpx` to inspect matches visually.
+
+## Shape interval measurements
+
+- Measure shape-mode distance and duration between the chosen crossing events.
+  Use the selected sample for each missing crossing. Keep the original crossing
+  brackets in the GPX export. Recalculate metrics whenever fallback changes the interval.
