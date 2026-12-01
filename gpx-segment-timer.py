@@ -198,6 +198,19 @@ def _flatten_track_points_from_gpx(gpx: Any) -> List[Dict[str, Any]]:
     return points
 
 
+def recorded_parts(gpx):
+    """Return original track segment ranges in flattened sample coordinates."""
+    parts = []
+    cursor = 0
+    for track in gpx.tracks:
+        for segment in track.segments:
+            if segment.points:
+                end = cursor + len(segment.points)
+                parts.append((cursor, end))
+                cursor = end
+    return parts
+
+
 def _extract_named_marker_points(gpx: Any) -> Tuple[List[Tuple[str, Dict[str, Any], int]], List[str]]:
     markers: List[Tuple[str, Dict[str, Any], int]] = []
     warnings: List[str] = []
@@ -2439,6 +2452,535 @@ def output_results(results: List[Dict[str, Any]],
 # Main Routine
 # -------------------------------------
 
+def match_shape_part(recorded_points, rec_cum_dists, full_recording, offset,
+                     part_number, parts, ref_points, seg_filename, args,
+                     results, all_accepted_windows):
+    shape_mode = "step_vectors" if args.shape_mode == "auto" else args.shape_mode
+    lat_scale_ref = sum(p["lat"] for p in ref_points) / len(ref_points)
+
+    ref_start_coords = (ref_points[0]['lat'], ref_points[0]['lon'])
+    ref_end_coords = (ref_points[-1]['lat'], ref_points[-1]['lon'])
+    ref_distance = compute_total_distance(ref_points)
+    logging.info("Reference '%s' start: (%.6f, %.6f), end: (%.6f, %.6f), distance: %.2f m",
+                 seg_filename, ref_start_coords[0], ref_start_coords[1],
+                 ref_end_coords[0], ref_end_coords[1], ref_distance)
+    resample_count = args.resample_count
+    if args.target_spacing_m > 0:
+        resample_count = compute_resample_count(ref_points, args.target_spacing_m, args.resample_max)
+
+    if not shape_bounds_overlap(recorded_points, ref_points, lat_scale_ref, args.gps_error_m, seg_filename):
+        logging.info("No matching segments found for reference '%s'.", seg_filename)
+        return
+    ref_index = PolylineIndex(_points_to_xy(
+        [(p["lat"], p["lon"]) for p in ref_points], ref_start_coords, lat_scale_ref))
+    matches = find_all_segment_matches(
+        recorded_points,
+        ref_points,
+        candidate_margin=args.candidate_margin,
+        dtw_threshold=args.dtw_threshold,
+        dtw_window_m=args.dtw_window_m,
+        dtw_window_max_avg=args.dtw_window_max_avg,
+        resample_count=resample_count,
+        shape_mode=shape_mode,
+        lat_scale_ref=lat_scale_ref,
+        min_gap=args.min_gap,
+        bbox_margin_m=args.bbox_margin,
+        gps_error_m=args.gps_error_m,
+        candidate_endpoint_margin_m=args.candidate_endpoint_margin_m,
+        envelope_max_m=args.envelope_max_m,
+        envelope_allow_off=(int(args.envelope_allow_off[0]), float(args.envelope_allow_off[1])),
+        envelope_sample_max=args.envelope_sample_max,
+        strict_envelope_window_m=args.strict_envelope_window_m,
+        strict_envelope_off_pct=args.strict_envelope_off_pct,
+        prefilter_xtrack_p95_m=args.prefilter_xtrack_p95_m,
+        prefilter_xtrack_max_m=args.prefilter_xtrack_max_m,
+        prefilter_xtrack_samples=args.prefilter_xtrack_samples,
+        dump_pattern=args.dump_candidates_gpx,
+        ref_name=seg_filename if len(parts) == 1 else f"{seg_filename}.part{part_number}",
+        rec_cum_dists=rec_cum_dists,
+        ref_index=ref_index,
+    )
+    if not matches:
+        logging.info("No matching segments found for reference '%s'.", seg_filename)
+        return
+
+    reference_cumulative = [0.0]
+    for previous, point in zip(ref_points, ref_points[1:]):
+        reference_cumulative.append(reference_cumulative[-1] + haversine_distance(
+            (previous['lat'], previous['lon']), (point['lat'], point['lon'])))
+    reference_sampler = make_distance_sampler(ref_points, reference_cumulative)
+    recorded_distance_sampler = make_distance_sampler(recorded_points, rec_cum_dists)
+    L = max(3, int(0.1 * resample_count))
+    endpoint_context_m = 0.1 * ref_distance
+    ref_start_sub, _ = reference_sampler(0., endpoint_context_m, L)
+    ref_end_sub, _ = reference_sampler(ref_distance - endpoint_context_m, ref_distance, L)
+    crossing_L = max(args.crossing_shape_window_min, int(args.crossing_shape_window_frac * resample_count))
+    crossing_context_m = min(ref_distance, args.crossing_shape_window_frac * ref_distance)
+    ref_start_sub_cross, _ = reference_sampler(0., crossing_context_m, crossing_L)
+    ref_end_sub_cross, _ = reference_sampler(ref_distance - crossing_context_m, ref_distance, crossing_L)
+    ref_start_shape_cross = build_shape_sequence(ref_start_sub_cross, shape_mode, lat_scale_ref)
+    ref_end_shape_cross = build_shape_sequence(ref_end_sub_cross, shape_mode, lat_scale_ref)
+
+    accepted_windows: List[Tuple[int, int]] = []
+    if args.verbose:
+        seg_cfg = argparse.Namespace(
+            ref_segment=seg_filename,
+            resample_count=resample_count,
+            crossing_L=crossing_L,
+            crossing_edge_window_s=args.crossing_edge_window_s,
+            line_length_m=args.line_length_m,
+            bbox_margin=args.bbox_margin,
+            candidate_margin=args.candidate_margin,
+            crossing_window_max_m=args.crossing_window_max,
+        )
+        log_config(seg_cfg, "Segment")
+    for (start_idx, end_idx, dtw_avg, orig_start, orig_end) in matches:
+        if args.no_refinement:
+            logging.info("Skipping refinement", orig_start, orig_end)
+            final_start, final_end = start_idx, end_idx
+            used_fallback = False
+        else:
+            grid_start, grid_end = refine_boundaries_iteratively(
+                    recorded_points, start_idx, end_idx,
+                    ref_start_coords, ref_end_coords, ref_distance, rec_cum_dists,
+                    iterative_window_start=args.iterative_window_start,
+                    iterative_window_end=args.iterative_window_end,
+                    penalty_weight=args.penalty_weight)
+            spatial_weight = args.endpoint_spatial_weight
+            final_start = refine_endpoint_boundary(
+                recorded_points, grid_start, ref_start_sub, L, args.endpoint_window_start, True,
+                shape_mode, lat_scale_ref, ref_start_coords, spatial_weight, rec_cum_dists, recorded_distance_sampler, endpoint_context_m)
+            final_end = refine_endpoint_boundary(
+                recorded_points, grid_end - 1, ref_end_sub, L, args.endpoint_window_end, False,
+                shape_mode, lat_scale_ref, ref_end_coords, spatial_weight, rec_cum_dists, recorded_distance_sampler, endpoint_context_m) + 1
+            # Fallback if refinement breaks monotonicity/length
+            used_fallback = False
+            if final_end <= final_start:
+                logging.warning("Refinement produced end<=start for '%s'; falling back to original candidate [%d,%d).", seg_filename, orig_start, orig_end)
+                final_start, final_end = orig_start, orig_end
+                used_fallback = True
+
+        def compute_crossings_and_diffs(start_idx: int, end_idx: int) -> Tuple[Tuple[float, float], Tuple[float, float], float, float, Optional[Dict[str, Any]], Optional[Dict[str, Any]]]:
+            def capped_crossings(points, anchor, normal, left, right, scale, half_len, center):
+                return find_line_crossings_in_distance_window(
+                    points, rec_cum_dists, anchor, normal, center,
+                    args.crossing_window_max, scale, half_len, left, right + 1)
+
+            def capped_crossing(points, anchor, normal, left, right, scale, pick_last, half_len, center):
+                crossings = capped_crossings(points, anchor, normal, left, right, scale, half_len, center)
+                return (crossings[-1] if pick_last else crossings[0]) if crossings else None
+
+            start_cross = None
+            end_cross = None
+            start_crossings: List[Dict[str, Any]] = []
+            end_crossings: List[Dict[str, Any]] = []
+            crossing_shape_weight = args.crossing_shape_weight
+            line_half_len = max(0.0, args.line_length_m / 2.0) if args.line_length_m > 0 else None
+            pair_resample = max(3, int(0.6 * resample_count))
+            pair_resample = min(pair_resample, resample_count)
+            ref_pair_resampled = resample_points(ref_points, pair_resample)
+            ref_pair_shape = build_shape_sequence(ref_pair_resampled, shape_mode, lat_scale_ref)
+            pair_shape_cache: Dict[Tuple[int, int], float] = {}
+            def local_shape_cost(crossing: Dict[str, Any], is_start: bool) -> float:
+                idx0 = crossing.get("idx0")
+                idx1 = crossing.get("idx1")
+                if idx0 is None or idx1 is None:
+                    return float("inf")
+                point = recorded_points[idx0]
+                position_m = rec_cum_dists[idx0] + haversine_distance(
+                    (point['lat'], point['lon']), (crossing['lat'], crossing['lon']))
+                if is_start:
+                    lo, hi = position_m, position_m + crossing_context_m
+                    ref_shape = ref_start_shape_cross
+                else:
+                    lo, hi = position_m - crossing_context_m, position_m
+                    ref_shape = ref_end_shape_cross
+                if lo < -1e-6 or hi > rec_cum_dists[len(recorded_points)-1] + 1e-6:
+                    return float('inf')
+                candidate, _source_positions = recorded_distance_sampler(max(0.,lo), hi, crossing_L)
+                cand_shape = build_shape_sequence(candidate, shape_mode, lat_scale_ref)
+                if not cand_shape or not ref_shape:
+                    return float("inf")
+                dtw_distance, _ = fastdtw(cand_shape, ref_shape, dist=_DTW_DISTANCE_FN)
+                return dtw_distance / max(1, len(ref_shape))
+            def pair_shape_cost(start_crossing: Dict[str, Any], end_crossing: Dict[str, Any]) -> float:
+                s_idx = start_crossing.get("idx1")
+                e_idx = end_crossing.get("idx0")
+                if s_idx is None or e_idx is None:
+                    return float("inf")
+                if e_idx <= s_idx:
+                    return float("inf")
+                key = (s_idx, e_idx)
+                cached = pair_shape_cache.get(key)
+                if cached is not None:
+                    return cached
+                candidate = recorded_points[s_idx:e_idx + 1]
+                if len(candidate) < 2:
+                    pair_shape_cache[key] = float("inf")
+                    return pair_shape_cache[key]
+                candidate_resampled = resample_points(candidate, pair_resample)
+                cand_shape = build_shape_sequence(candidate_resampled, shape_mode, lat_scale_ref)
+                if not cand_shape or not ref_pair_shape:
+                    pair_shape_cache[key] = float("inf")
+                    return pair_shape_cache[key]
+                dtw_distance, _ = fastdtw(cand_shape, ref_pair_shape, dist=_DTW_DISTANCE_FN)
+                pair_shape_cache[key] = dtw_distance / max(1, len(ref_pair_shape))
+                return pair_shape_cache[key]
+            if len(ref_points) >= 2:
+                start_normal, start_lat_scale = compute_line_normal(ref_start_coords, (ref_points[1]['lat'], ref_points[1]['lon']))
+                end_normal, end_lat_scale = compute_line_normal(ref_end_coords, (ref_points[-2]['lat'], ref_points[-2]['lon']))
+                ratio_factor = max(1.0, (rec_cum_dists[min(end_idx, len(rec_cum_dists) - 1)] - rec_cum_dists[start_idx]) / max(ref_distance, 1e-9))
+                ratio_radius_m = args.crossing_expand_k * ref_distance * ratio_factor if args.crossing_expand_mode == 'ratio' else 0.0
+                expanded_start_m = min(args.crossing_window_max, max(args.endpoint_window_start, ratio_radius_m))
+                expanded_end_m = min(args.crossing_window_max, max(args.endpoint_window_end, ratio_radius_m))
+                s_lo, e_lo = 0, 0
+                s_hi = e_hi = len(recorded_points) - 1
+                start_crossings = find_line_crossings_in_time_window(
+                    recorded_points, rec_cum_dists, ref_start_coords, start_normal,
+                    start_idx, args.crossing_window_max, start_lat_scale,
+                    args.crossing_edge_window_s, line_half_len)
+                end_crossings = find_line_crossings_in_time_window(
+                    recorded_points, rec_cum_dists, ref_end_coords, end_normal,
+                    end_idx - 1, args.crossing_window_max, end_lat_scale,
+                    args.crossing_edge_window_s, line_half_len)
+                if not start_crossings:
+                    start_crossings = find_line_crossings_in_distance_window(
+                        recorded_points, rec_cum_dists, ref_start_coords, start_normal,
+                        start_idx, expanded_start_m, start_lat_scale, line_half_len)
+                    logging.info("Expanded start crossing search for '%s': radius_m=%.1f mode=%s hard_cap_m=%.1f",
+                                 seg_filename, expanded_start_m, args.crossing_expand_mode, args.crossing_window_max)
+                if not end_crossings:
+                    end_crossings = find_line_crossings_in_distance_window(
+                        recorded_points, rec_cum_dists, ref_end_coords, end_normal,
+                        end_idx - 1, expanded_end_m, end_lat_scale, line_half_len)
+                    logging.info("Expanded end crossing search for '%s': radius_m=%.1f mode=%s hard_cap_m=%.1f",
+                                 seg_filename, expanded_end_m, args.crossing_expand_mode, args.crossing_window_max)
+                start_cross = start_crossings[0] if start_crossings else None
+                end_cross = end_crossings[-1] if end_crossings else None
+
+                def end_crossings_for_start(s_idx: int) -> List[Dict[str, Any]]:
+                    extra = max(args.gps_error_m * 4.0, ref_distance * 0.02)
+                    lower = rec_cum_dists[s_idx] + ref_distance * (1 - args.candidate_margin) - extra
+                    upper = rec_cum_dists[s_idx] + ref_distance * (1 + args.candidate_margin) + extra
+                    import bisect as _bis
+                    e_lo = _bis.bisect_left(rec_cum_dists, lower, lo=s_idx + 1, hi=len(rec_cum_dists) - 1)
+                    e_hi = _bis.bisect_right(rec_cum_dists, upper, lo=s_idx + 1, hi=len(rec_cum_dists) - 1)
+                    return capped_crossings(recorded_points, ref_end_coords, end_normal, e_lo, e_hi, end_lat_scale, line_half_len, end_idx - 1)
+
+                def start_crossings_for_end(e_idx: int) -> List[Dict[str, Any]]:
+                    extra = max(args.gps_error_m * 4.0, ref_distance * 0.02)
+                    lower = rec_cum_dists[e_idx] - ref_distance * (1 + args.candidate_margin) - extra
+                    upper = rec_cum_dists[e_idx] - ref_distance * (1 - args.candidate_margin) + extra
+                    import bisect as _bis
+                    s_lo2 = _bis.bisect_left(rec_cum_dists, lower, lo=0, hi=e_idx)
+                    s_hi2 = _bis.bisect_right(rec_cum_dists, upper, lo=0, hi=e_idx)
+                    return capped_crossings(recorded_points, ref_start_coords, start_normal, s_lo2, s_hi2, start_lat_scale, line_half_len, start_idx)
+
+                if start_crossings and (end_cross is None or (end_cross and haversine_distance((end_cross["lat"], end_cross["lon"]), ref_end_coords) > args.bbox_margin)):
+                    extended_end: List[Dict[str, Any]] = []
+                    for sc in start_crossings:
+                        extended_end.extend(end_crossings_for_start(sc["idx1"]))
+                    if extended_end:
+                        end_crossings = extended_end
+
+                if end_crossings and (start_cross is None or (start_cross and haversine_distance((start_cross["lat"], start_cross["lon"]), ref_start_coords) > args.bbox_margin)):
+                    extended_start: List[Dict[str, Any]] = []
+                    for ec in end_crossings:
+                        extended_start.extend(start_crossings_for_end(ec["idx0"]))
+                    if extended_start:
+                        start_crossings = extended_start
+
+                if (start_cross is None or end_cross is None) or (
+                    (start_cross is not None and haversine_distance((start_cross["lat"], start_cross["lon"]), ref_start_coords) > args.bbox_margin)
+                    or (end_cross is not None and haversine_distance((end_cross["lat"], end_cross["lon"]), ref_end_coords) > args.bbox_margin)
+                ):
+                    if args.crossing_length_weight >= 0:
+                        length_weight = args.crossing_length_weight
+                    else:
+                        length_weight = max(0.05, min(0.5, args.gps_error_m / max(1.0, ref_distance) * 50.0))
+                    endpoint_weight = args.crossing_endpoint_weight
+                    start_shape_costs: Dict[Tuple[int, int], float] = {}
+                    end_shape_costs: Dict[Tuple[int, int], float] = {}
+                    for sc in start_crossings:
+                        key = (sc["idx0"], sc["idx1"])
+                        start_shape_costs[key] = local_shape_cost(sc, True)
+                    for ec in end_crossings:
+                        key = (ec["idx0"], ec["idx1"])
+                        end_shape_costs[key] = local_shape_cost(ec, False)
+                    best = None
+                    best_in_bounds = None
+                    import bisect as _bis
+                    for sc in start_crossings:
+                        s_idx = sc["idx1"]
+                        lower = rec_cum_dists[s_idx] + ref_distance * (1 - args.candidate_margin)
+                        upper = rec_cum_dists[s_idx] + ref_distance * (1 + args.candidate_margin)
+                        e_lo = _bis.bisect_left(rec_cum_dists, lower, lo=s_idx + 1, hi=len(rec_cum_dists) - 1)
+                        e_hi = _bis.bisect_right(rec_cum_dists, upper, lo=s_idx + 1, hi=len(rec_cum_dists) - 1)
+                        for ec in end_crossings:
+                            e_idx = ec["idx0"]
+                            if e_idx <= s_idx:
+                                continue
+                            in_window = e_lo <= e_idx <= e_hi
+                            seg_len = rec_cum_dists[e_idx] - rec_cum_dists[s_idx]
+                            length_err = abs(seg_len - ref_distance)
+                            s_diff = haversine_distance((sc["lat"], sc["lon"]), ref_start_coords)
+                            e_diff = haversine_distance((ec["lat"], ec["lon"]), ref_end_coords)
+                            sc_key = (sc["idx0"], sc["idx1"])
+                            ec_key = (ec["idx0"], ec["idx1"])
+                            shape_cost = pair_shape_cost(sc, ec)
+                            shape_cost += start_shape_costs.get(sc_key, float("inf"))
+                            shape_cost += 2.0 * end_shape_costs.get(ec_key, float("inf"))
+                            score = crossing_shape_weight * shape_cost + endpoint_weight * (s_diff + e_diff) + length_weight * length_err
+                            if not in_window:
+                                score += endpoint_weight * 5.0
+                            if s_diff <= args.bbox_margin and e_diff <= args.bbox_margin:
+                                in_bounds_score = crossing_shape_weight * shape_cost + length_weight * length_err * 0.2
+                                if best_in_bounds is None or in_bounds_score < best_in_bounds[0]:
+                                    best_in_bounds = (in_bounds_score, sc, ec)
+                            if best is None or score < best[0]:
+                                best = (score, sc, ec)
+                    if best_in_bounds is not None:
+                        start_cross, end_cross = best_in_bounds[1], best_in_bounds[2]
+                    elif best is not None:
+                        start_cross, end_cross = best[1], best[2]
+                        # If endpoint proximity still exceeds threshold, try snapping to best end/start crossing.
+                        s_idx = start_cross["idx1"]
+                        e_idx = end_cross["idx0"]
+                        if e_idx <= s_idx:
+                            start_cross = None
+                            end_cross = None
+                        if start_cross and end_cross:
+                            s_diff = haversine_distance((start_cross["lat"], start_cross["lon"]), ref_start_coords)
+                            e_diff = haversine_distance((end_cross["lat"], end_cross["lon"]), ref_end_coords)
+                            if e_diff > args.bbox_margin:
+                                best_end = None
+                                for ec in end_crossings:
+                                    e_idx = ec["idx0"]
+                                    if e_idx <= s_idx:
+                                        continue
+                                    seg_len = rec_cum_dists[e_idx] - rec_cum_dists[s_idx]
+                                    length_err = abs(seg_len - ref_distance)
+                                    e_diff = haversine_distance((ec["lat"], ec["lon"]), ref_end_coords)
+                                    score = endpoint_weight * e_diff + length_weight * length_err
+                                    if best_end is None or score < best_end[0]:
+                                        best_end = (score, ec)
+                                if best_end is not None:
+                                    end_cross = best_end[1]
+                            if s_diff > args.bbox_margin:
+                                best_start = None
+                                e_idx = end_cross["idx0"]
+                                for sc in start_crossings:
+                                    s_idx = sc["idx1"]
+                                    if e_idx <= s_idx:
+                                        continue
+                                    seg_len = rec_cum_dists[e_idx] - rec_cum_dists[s_idx]
+                                    length_err = abs(seg_len - ref_distance)
+                                    s_diff = haversine_distance((sc["lat"], sc["lon"]), ref_start_coords)
+                                    score = endpoint_weight * s_diff + length_weight * length_err
+                                    if best_start is None or score < best_start[0]:
+                                        best_start = (score, sc)
+                                if best_start is not None:
+                                    start_cross = best_start[1]
+                # If still out of bounds, prioritize endpoint proximity over length.
+                if start_cross and end_cross:
+                    s_diff = haversine_distance((start_cross["lat"], start_cross["lon"]), ref_start_coords)
+                    e_diff = haversine_distance((end_cross["lat"], end_cross["lon"]), ref_end_coords)
+                    if e_diff > args.bbox_margin and start_crossings:
+                        s_idx = start_cross["idx1"]
+                        best_end = None
+                        for ec in end_crossings:
+                            e_idx = ec["idx0"]
+                            if e_idx <= s_idx:
+                                continue
+                            e_diff = haversine_distance((ec["lat"], ec["lon"]), ref_end_coords)
+                            if e_diff > args.bbox_margin:
+                                continue
+                            score = endpoint_weight * e_diff
+                            if best_end is None or score < best_end[0]:
+                                best_end = (score, ec)
+                        if best_end is not None:
+                            end_cross = best_end[1]
+                    if s_diff > args.bbox_margin and end_crossings:
+                        e_idx = end_cross["idx0"]
+                        best_start = None
+                        for sc in start_crossings:
+                            s_idx = sc["idx1"]
+                            if e_idx <= s_idx:
+                                continue
+                            s_diff = haversine_distance((sc["lat"], sc["lon"]), ref_start_coords)
+                            if s_diff > args.bbox_margin:
+                                continue
+                            score = endpoint_weight * s_diff
+                            if best_start is None or score < best_start[0]:
+                                best_start = (score, sc)
+                        if best_start is not None:
+                            start_cross = best_start[1]
+            if start_cross:
+                start_coords = (start_cross["lat"], start_cross["lon"])
+            else:
+                start_coords = (recorded_points[start_idx]['lat'], recorded_points[start_idx]['lon'])
+            if end_cross:
+                end_coords = (end_cross["lat"], end_cross["lon"])
+            else:
+                end_coords = (recorded_points[end_idx - 1]['lat'], recorded_points[end_idx - 1]['lon'])
+            start_d = haversine_distance(start_coords, ref_start_coords)
+            end_d = haversine_distance(end_coords, ref_end_coords)
+            return start_coords, end_coords, start_d, end_d, start_cross, end_cross
+
+        selected_window, crossing_metrics, restored_crossings = select_crossing_window(
+            (final_start, final_end), (orig_start, orig_end),
+            compute_crossings_and_diffs, args.bbox_margin)
+        if restored_crossings:
+            final_start, final_end = selected_window
+            used_fallback = True
+            logging.info("Restored original DTW candidate for '%s' at [%d,%d): additional crossing retained within configured caps.",
+                         seg_filename, final_start, final_end)
+        def evaluate_interval(window, metrics):
+            _, _, start_diff, end_diff, start_crossing, end_crossing = metrics
+            interval = shape_interval(recorded_points, rec_cum_dists, *window, start_crossing, end_crossing)
+            if interval is None:
+                return None, "invalid boundary interval"
+            ratio = (interval.finish_m - interval.start_m) / ref_distance if ref_distance > 0 else math.inf
+            if args.min_length_ratio > 0 and ratio < args.min_length_ratio:
+                return None, f"length ratio {ratio:.3f} below min {args.min_length_ratio:.3f}"
+            aligned = max(start_diff, end_diff) <= args.bbox_margin
+            if not args.allow_length_mismatch and not aligned and abs(ratio - 1.0) > args.candidate_margin:
+                return None, f"length ratio {ratio:.3f} outside candidate margin"
+            if not aligned and not args.skip_endpoint_checks:
+                return None, "endpoint deviation"
+            return interval, None
+
+        interval, reason = evaluate_interval(selected_window, crossing_metrics)
+        if interval is None and selected_window != (orig_start, orig_end):
+            selected_window = orig_start, orig_end
+            crossing_metrics = compute_crossings_and_diffs(*selected_window)
+            interval, reason = evaluate_interval(selected_window, crossing_metrics)
+        if interval is None:
+            logging.info("Rejected DTW winner for '%s' at [%d,%d): %s.",
+                         seg_filename, *selected_window, reason)
+            continue
+        _, _, start_diff, end_diff, start_crossing, end_crossing = crossing_metrics
+        final_start, final_end = interval.start, interval.end
+        detected_distance = interval.finish_m - interval.start_m
+        logging.info("Detected start for '%s' is %.2f m from ref start (limit: %.2f m).",
+                     seg_filename, start_diff, args.bbox_margin)
+        logging.info("Detected end for '%s' is %.2f m from ref end (limit: %.2f m).",
+                     seg_filename, end_diff, args.bbox_margin)
+        logging.info("Detected segment length for '%s' is %.2f m; Reference segment length is %.2f m.",
+                     seg_filename, detected_distance, ref_distance)
+        start_time = recorded_points[final_start].get("time")
+        end_time = recorded_points[final_end - 1].get("time")
+        if start_time and end_time:
+            raw_delta = (end_time - start_time).total_seconds()
+            logging.info("Segment timestamps for '%s': start_idx=%d time=%s end_idx=%d time=%s raw_delta=%.2f",
+                         seg_filename, final_start, start_time, final_end - 1, end_time, raw_delta)
+        if start_crossing and end_crossing and start_crossing.get("time") and end_crossing.get("time"):
+            crossing_delta = (end_crossing["time"] - start_crossing["time"]).total_seconds()
+            logging.info("Crossing timestamps for '%s': start=%s end=%s delta=%.2f",
+                         seg_filename, start_crossing["time"], end_crossing["time"], crossing_delta)
+        if start_crossing and start_crossing.get("interp"):
+            s_idx0 = start_crossing.get("idx0")
+            s_idx1 = start_crossing.get("idx1")
+            if s_idx0 is not None and s_idx1 is not None:
+                s_t0 = recorded_points[s_idx0].get("time")
+                s_t1 = recorded_points[s_idx1].get("time")
+                logging.info("Start interpolation for '%s': idx0=%d time0=%s idx1=%d time1=%s interp_time=%s",
+                             seg_filename, s_idx0, s_t0, s_idx1, s_t1, start_crossing.get("time"))
+        if end_crossing and end_crossing.get("interp"):
+            e_idx0 = end_crossing.get("idx0")
+            e_idx1 = end_crossing.get("idx1")
+            if e_idx0 is not None and e_idx1 is not None:
+                e_t0 = recorded_points[e_idx0].get("time")
+                e_t1 = recorded_points[e_idx1].get("time")
+                logging.info("Finish interpolation for '%s': idx0=%d time0=%s idx1=%d time1=%s interp_time=%s",
+                             seg_filename, e_idx0, e_t0, e_idx1, e_t1, end_crossing.get("time"))
+        if args.final_xtrack_p95_m > 0 or args.final_xtrack_max_m > 0:
+            p95, xmax = compute_xtrack_stats(
+                recorded_points, ref_points, lat_scale_ref, final_start, final_end,
+                sample_max=args.final_xtrack_samples, ref_index=ref_index
+            )
+            if p95 is not None and xmax is not None:
+                logging.info("Final xtrack for '%s': p95=%.2f m, max=%.2f m.",
+                             seg_filename, p95, xmax)
+                if args.final_xtrack_p95_m > 0 and p95 > args.final_xtrack_p95_m:
+                    logging.warning("Rejected match for '%s': xtrack p95 %.2f m exceeds %.2f m.",
+                                    seg_filename, p95, args.final_xtrack_p95_m)
+                    logging.info("Rejected DTW winner for '%s' at [%d,%d): xtrack p95 gate.",
+                                 seg_filename, final_start, final_end)
+                    continue
+                if args.final_xtrack_max_m > 0 and xmax > args.final_xtrack_max_m:
+                    logging.warning("Rejected match for '%s': xtrack max %.2f m exceeds %.2f m.",
+                                    seg_filename, xmax, args.final_xtrack_max_m)
+                    logging.info("Rejected DTW winner for '%s' at [%d,%d): xtrack max gate.",
+                                 seg_filename, final_start, final_end)
+                    continue
+        time_seconds = None
+        if interval.start_time is not None and interval.finish_time is not None:
+            time_seconds = (interval.finish_time - interval.start_time).total_seconds()
+            if time_seconds < 0:
+                time_seconds = None
+        time_str = str(datetime.timedelta(seconds=int(time_seconds))) if time_seconds is not None else "N/A"
+        for (prev_s, prev_e) in accepted_windows:
+            overlap = max(0, min(final_end, prev_e) - max(final_start, prev_s))
+            if overlap <= 0:
+                continue
+            denom = min(prev_e - prev_s, final_end - final_start)
+            if denom > 0 and overlap / denom > 0.9:
+                logging.info("Skipping near-duplicate match for '%s' at [%d,%d].", seg_filename, final_start, final_end)
+                logging.info("Rejected DTW winner for '%s' at [%d,%d): near-duplicate overlap.",
+                             seg_filename, final_start, final_end)
+                break
+        else:
+            accepted_windows.append((final_start, final_end))
+            final_start += offset
+            final_end += offset
+            for event in (start_crossing, end_crossing):
+                if event is not None:
+                    event["idx0"] += offset
+                    event["idx1"] += offset
+            all_accepted_windows.append((final_start, final_end))
+            match_num = len(results) + 1
+            result = {
+                "match_num": match_num,
+                "segment": seg_filename,
+                "start_index": final_start,
+                "end_index": final_end,
+                "start_cross_idx0": start_crossing.get("idx0") if start_crossing else None,
+                "start_cross_idx1": start_crossing.get("idx1") if start_crossing else None,
+                "end_cross_idx0": end_crossing.get("idx0") if end_crossing else None,
+                "end_cross_idx1": end_crossing.get("idx1") if end_crossing else None,
+                "start_cross_interp": bool(start_crossing.get("interp")) if start_crossing else False,
+                "end_cross_interp": bool(end_crossing.get("interp")) if end_crossing else False,
+                "ref_distance": ref_distance,
+                "detected_distance": detected_distance,
+                "dtw_avg": dtw_avg,
+                "time_seconds": time_seconds,
+                "time_str": time_str,
+                "ref_start": f"({ref_start_coords[0]:.6f}, {ref_start_coords[1]:.6f})",
+                "ref_end": f"({ref_end_coords[0]:.6f}, {ref_end_coords[1]:.6f})",
+                "start_diff": start_diff,
+                "end_diff": end_diff,
+                "start_crossing": start_crossing,
+                "end_crossing": end_crossing
+            }
+            results.append(result)
+            logging.info("Segment %s: indices (%d, %d), ref_dist=%.2f m, detected_dist=%.2f m, dtw_avg=%.2f, time=%s, start_diff=%.2f m, end_diff=%.2f m",
+                         seg_filename, final_start, final_end, ref_distance, detected_distance, dtw_avg, time_str, start_diff, end_diff)
+            if args.export_gpx:
+                export_filename = f"{os.path.splitext(args.export_gpx_file)[0]}_{seg_filename}_match{match_num}.gpx"
+                export_match_bundle(
+                    result,
+                    full_recording,
+                    ref_points,
+                    args.recorded,
+                    seg_filename,
+                    export_filename,
+                    args.bbox_margin,
+                    match_num,
+                    args.line_length_m,
+                )
+
+
 def main() -> None:
     """
     Main routine: Parses command-line arguments, loads the recorded track and reference segments,
@@ -2634,7 +3176,11 @@ def main() -> None:
     if args.verbose:
         log_config(args, "Initial")
     logging.info("Loading recorded track: %s", args.recorded)
-    recorded_points = load_gpx_points(args.recorded, stats_label="Recorded")
+    recorded_gpx = read_gpx(args.recorded, "Recorded")
+    recorded_points = _flatten_track_points_from_gpx(recorded_gpx)
+    logging.debug("Loaded %d points from %s.", len(recorded_points), args.recorded)
+    parts = recorded_parts(recorded_gpx)
+    del recorded_gpx
     if not recorded_points:
         logging.error("No points found in recorded GPX file: %s", args.recorded)
         return
@@ -2821,524 +3367,12 @@ def main() -> None:
                             finish_line_points=candidate.get("finish_line"),
                         )
             continue
-        shape_mode = "step_vectors" if args.shape_mode == "auto" else args.shape_mode
-        lat_scale_ref = sum(p["lat"] for p in ref_points) / len(ref_points)
-
-        ref_start_coords = (ref_points[0]['lat'], ref_points[0]['lon'])
-        ref_end_coords = (ref_points[-1]['lat'], ref_points[-1]['lon'])
-        ref_distance = compute_total_distance(ref_points)
-        logging.info("Reference '%s' start: (%.6f, %.6f), end: (%.6f, %.6f), distance: %.2f m",
-                     seg_filename, ref_start_coords[0], ref_start_coords[1],
-                     ref_end_coords[0], ref_end_coords[1], ref_distance)
-        resample_count = args.resample_count
-        if args.target_spacing_m > 0:
-            resample_count = compute_resample_count(ref_points, args.target_spacing_m, args.resample_max)
-
-        if not shape_bounds_overlap(recorded_points, ref_points, lat_scale_ref, args.gps_error_m, seg_filename):
-            logging.info("No matching segments found for reference '%s'.", seg_filename)
-            continue
-        ref_index = PolylineIndex(_points_to_xy(
-            [(p["lat"], p["lon"]) for p in ref_points], ref_start_coords, lat_scale_ref))
-        matches = find_all_segment_matches(
-            recorded_points,
-            ref_points,
-            candidate_margin=args.candidate_margin,
-            dtw_threshold=args.dtw_threshold,
-            dtw_window_m=args.dtw_window_m,
-            dtw_window_max_avg=args.dtw_window_max_avg,
-            resample_count=resample_count,
-            shape_mode=shape_mode,
-            lat_scale_ref=lat_scale_ref,
-            min_gap=args.min_gap,
-            bbox_margin_m=args.bbox_margin,
-            gps_error_m=args.gps_error_m,
-            candidate_endpoint_margin_m=args.candidate_endpoint_margin_m,
-            envelope_max_m=args.envelope_max_m,
-            envelope_allow_off=(int(args.envelope_allow_off[0]), float(args.envelope_allow_off[1])),
-            envelope_sample_max=args.envelope_sample_max,
-            strict_envelope_window_m=args.strict_envelope_window_m,
-            strict_envelope_off_pct=args.strict_envelope_off_pct,
-            prefilter_xtrack_p95_m=args.prefilter_xtrack_p95_m,
-            prefilter_xtrack_max_m=args.prefilter_xtrack_max_m,
-            prefilter_xtrack_samples=args.prefilter_xtrack_samples,
-            dump_pattern=args.dump_candidates_gpx,
-            ref_name=seg_filename,
-            rec_cum_dists=rec_cum_dists,
-            ref_index=ref_index,
-        )
-        if not matches:
-            logging.info("No matching segments found for reference '%s'.", seg_filename)
-            continue
-
-        reference_cumulative = [0.0]
-        for previous, point in zip(ref_points, ref_points[1:]):
-            reference_cumulative.append(reference_cumulative[-1] + haversine_distance(
-                (previous['lat'], previous['lon']), (point['lat'], point['lon'])))
-        reference_sampler = make_distance_sampler(ref_points, reference_cumulative)
-        recorded_distance_sampler = make_distance_sampler(recorded_points, rec_cum_dists)
-        L = max(3, int(0.1 * resample_count))
-        endpoint_context_m = 0.1 * ref_distance
-        ref_start_sub, _ = reference_sampler(0., endpoint_context_m, L)
-        ref_end_sub, _ = reference_sampler(ref_distance - endpoint_context_m, ref_distance, L)
-        crossing_L = max(args.crossing_shape_window_min, int(args.crossing_shape_window_frac * resample_count))
-        crossing_context_m = min(ref_distance, args.crossing_shape_window_frac * ref_distance)
-        ref_start_sub_cross, _ = reference_sampler(0., crossing_context_m, crossing_L)
-        ref_end_sub_cross, _ = reference_sampler(ref_distance - crossing_context_m, ref_distance, crossing_L)
-        ref_start_shape_cross = build_shape_sequence(ref_start_sub_cross, shape_mode, lat_scale_ref)
-        ref_end_shape_cross = build_shape_sequence(ref_end_sub_cross, shape_mode, lat_scale_ref)
-
-        accepted_windows: List[Tuple[int, int]] = []
-        if args.verbose:
-            seg_cfg = argparse.Namespace(
-                ref_segment=seg_filename,
-                resample_count=resample_count,
-                crossing_L=crossing_L,
-                crossing_edge_window_s=args.crossing_edge_window_s,
-                line_length_m=args.line_length_m,
-                bbox_margin=args.bbox_margin,
-                candidate_margin=args.candidate_margin,
-                crossing_window_max_m=args.crossing_window_max,
-            )
-            log_config(seg_cfg, "Segment")
-        for (start_idx, end_idx, dtw_avg, orig_start, orig_end) in matches:
-            if args.no_refinement:
-                logging.info("Skipping refinement", orig_start, orig_end)
-                final_start, final_end = start_idx, end_idx
-                used_fallback = False
-            else:
-                grid_start, grid_end = refine_boundaries_iteratively(
-                        recorded_points, start_idx, end_idx,
-                        ref_start_coords, ref_end_coords, ref_distance, rec_cum_dists,
-                        iterative_window_start=args.iterative_window_start,
-                        iterative_window_end=args.iterative_window_end,
-                        penalty_weight=args.penalty_weight)
-                spatial_weight = args.endpoint_spatial_weight
-                final_start = refine_endpoint_boundary(
-                    recorded_points, grid_start, ref_start_sub, L, args.endpoint_window_start, True,
-                    shape_mode, lat_scale_ref, ref_start_coords, spatial_weight, rec_cum_dists, recorded_distance_sampler, endpoint_context_m)
-                final_end = refine_endpoint_boundary(
-                    recorded_points, grid_end - 1, ref_end_sub, L, args.endpoint_window_end, False,
-                    shape_mode, lat_scale_ref, ref_end_coords, spatial_weight, rec_cum_dists, recorded_distance_sampler, endpoint_context_m) + 1
-                # Fallback if refinement breaks monotonicity/length
-                used_fallback = False
-                if final_end <= final_start:
-                    logging.warning("Refinement produced end<=start for '%s'; falling back to original candidate [%d,%d).", seg_filename, orig_start, orig_end)
-                    final_start, final_end = orig_start, orig_end
-                    used_fallback = True
-
-            def compute_crossings_and_diffs(start_idx: int, end_idx: int) -> Tuple[Tuple[float, float], Tuple[float, float], float, float, Optional[Dict[str, Any]], Optional[Dict[str, Any]]]:
-                def capped_crossings(points, anchor, normal, left, right, scale, half_len, center):
-                    return find_line_crossings_in_distance_window(
-                        points, rec_cum_dists, anchor, normal, center,
-                        args.crossing_window_max, scale, half_len, left, right + 1)
-
-                def capped_crossing(points, anchor, normal, left, right, scale, pick_last, half_len, center):
-                    crossings = capped_crossings(points, anchor, normal, left, right, scale, half_len, center)
-                    return (crossings[-1] if pick_last else crossings[0]) if crossings else None
-
-                start_cross = None
-                end_cross = None
-                start_crossings: List[Dict[str, Any]] = []
-                end_crossings: List[Dict[str, Any]] = []
-                crossing_shape_weight = args.crossing_shape_weight
-                line_half_len = max(0.0, args.line_length_m / 2.0) if args.line_length_m > 0 else None
-                pair_resample = max(3, int(0.6 * resample_count))
-                pair_resample = min(pair_resample, resample_count)
-                ref_pair_resampled = resample_points(ref_points, pair_resample)
-                ref_pair_shape = build_shape_sequence(ref_pair_resampled, shape_mode, lat_scale_ref)
-                pair_shape_cache: Dict[Tuple[int, int], float] = {}
-                def local_shape_cost(crossing: Dict[str, Any], is_start: bool) -> float:
-                    idx0 = crossing.get("idx0")
-                    idx1 = crossing.get("idx1")
-                    if idx0 is None or idx1 is None:
-                        return float("inf")
-                    point = recorded_points[idx0]
-                    position_m = rec_cum_dists[idx0] + haversine_distance(
-                        (point['lat'], point['lon']), (crossing['lat'], crossing['lon']))
-                    if is_start:
-                        lo, hi = position_m, position_m + crossing_context_m
-                        ref_shape = ref_start_shape_cross
-                    else:
-                        lo, hi = position_m - crossing_context_m, position_m
-                        ref_shape = ref_end_shape_cross
-                    if lo < -1e-6 or hi > rec_cum_dists[len(recorded_points)-1] + 1e-6:
-                        return float('inf')
-                    candidate, _source_positions = recorded_distance_sampler(max(0.,lo), hi, crossing_L)
-                    cand_shape = build_shape_sequence(candidate, shape_mode, lat_scale_ref)
-                    if not cand_shape or not ref_shape:
-                        return float("inf")
-                    dtw_distance, _ = fastdtw(cand_shape, ref_shape, dist=_DTW_DISTANCE_FN)
-                    return dtw_distance / max(1, len(ref_shape))
-                def pair_shape_cost(start_crossing: Dict[str, Any], end_crossing: Dict[str, Any]) -> float:
-                    s_idx = start_crossing.get("idx1")
-                    e_idx = end_crossing.get("idx0")
-                    if s_idx is None or e_idx is None:
-                        return float("inf")
-                    if e_idx <= s_idx:
-                        return float("inf")
-                    key = (s_idx, e_idx)
-                    cached = pair_shape_cache.get(key)
-                    if cached is not None:
-                        return cached
-                    candidate = recorded_points[s_idx:e_idx + 1]
-                    if len(candidate) < 2:
-                        pair_shape_cache[key] = float("inf")
-                        return pair_shape_cache[key]
-                    candidate_resampled = resample_points(candidate, pair_resample)
-                    cand_shape = build_shape_sequence(candidate_resampled, shape_mode, lat_scale_ref)
-                    if not cand_shape or not ref_pair_shape:
-                        pair_shape_cache[key] = float("inf")
-                        return pair_shape_cache[key]
-                    dtw_distance, _ = fastdtw(cand_shape, ref_pair_shape, dist=_DTW_DISTANCE_FN)
-                    pair_shape_cache[key] = dtw_distance / max(1, len(ref_pair_shape))
-                    return pair_shape_cache[key]
-                if len(ref_points) >= 2:
-                    start_normal, start_lat_scale = compute_line_normal(ref_start_coords, (ref_points[1]['lat'], ref_points[1]['lon']))
-                    end_normal, end_lat_scale = compute_line_normal(ref_end_coords, (ref_points[-2]['lat'], ref_points[-2]['lon']))
-                    ratio_factor = max(1.0, (rec_cum_dists[min(end_idx, len(rec_cum_dists) - 1)] - rec_cum_dists[start_idx]) / max(ref_distance, 1e-9))
-                    ratio_radius_m = args.crossing_expand_k * ref_distance * ratio_factor if args.crossing_expand_mode == 'ratio' else 0.0
-                    expanded_start_m = min(args.crossing_window_max, max(args.endpoint_window_start, ratio_radius_m))
-                    expanded_end_m = min(args.crossing_window_max, max(args.endpoint_window_end, ratio_radius_m))
-                    s_lo, e_lo = 0, 0
-                    s_hi = e_hi = len(recorded_points) - 1
-                    start_crossings = find_line_crossings_in_time_window(
-                        recorded_points, rec_cum_dists, ref_start_coords, start_normal,
-                        start_idx, args.crossing_window_max, start_lat_scale,
-                        args.crossing_edge_window_s, line_half_len)
-                    end_crossings = find_line_crossings_in_time_window(
-                        recorded_points, rec_cum_dists, ref_end_coords, end_normal,
-                        end_idx - 1, args.crossing_window_max, end_lat_scale,
-                        args.crossing_edge_window_s, line_half_len)
-                    if not start_crossings:
-                        start_crossings = find_line_crossings_in_distance_window(
-                            recorded_points, rec_cum_dists, ref_start_coords, start_normal,
-                            start_idx, expanded_start_m, start_lat_scale, line_half_len)
-                        logging.info("Expanded start crossing search for '%s': radius_m=%.1f mode=%s hard_cap_m=%.1f",
-                                     seg_filename, expanded_start_m, args.crossing_expand_mode, args.crossing_window_max)
-                    if not end_crossings:
-                        end_crossings = find_line_crossings_in_distance_window(
-                            recorded_points, rec_cum_dists, ref_end_coords, end_normal,
-                            end_idx - 1, expanded_end_m, end_lat_scale, line_half_len)
-                        logging.info("Expanded end crossing search for '%s': radius_m=%.1f mode=%s hard_cap_m=%.1f",
-                                     seg_filename, expanded_end_m, args.crossing_expand_mode, args.crossing_window_max)
-                    start_cross = start_crossings[0] if start_crossings else None
-                    end_cross = end_crossings[-1] if end_crossings else None
-
-                    def end_crossings_for_start(s_idx: int) -> List[Dict[str, Any]]:
-                        extra = max(args.gps_error_m * 4.0, ref_distance * 0.02)
-                        lower = rec_cum_dists[s_idx] + ref_distance * (1 - args.candidate_margin) - extra
-                        upper = rec_cum_dists[s_idx] + ref_distance * (1 + args.candidate_margin) + extra
-                        import bisect as _bis
-                        e_lo = _bis.bisect_left(rec_cum_dists, lower, lo=s_idx + 1, hi=len(rec_cum_dists) - 1)
-                        e_hi = _bis.bisect_right(rec_cum_dists, upper, lo=s_idx + 1, hi=len(rec_cum_dists) - 1)
-                        return capped_crossings(recorded_points, ref_end_coords, end_normal, e_lo, e_hi, end_lat_scale, line_half_len, end_idx - 1)
-
-                    def start_crossings_for_end(e_idx: int) -> List[Dict[str, Any]]:
-                        extra = max(args.gps_error_m * 4.0, ref_distance * 0.02)
-                        lower = rec_cum_dists[e_idx] - ref_distance * (1 + args.candidate_margin) - extra
-                        upper = rec_cum_dists[e_idx] - ref_distance * (1 - args.candidate_margin) + extra
-                        import bisect as _bis
-                        s_lo2 = _bis.bisect_left(rec_cum_dists, lower, lo=0, hi=e_idx)
-                        s_hi2 = _bis.bisect_right(rec_cum_dists, upper, lo=0, hi=e_idx)
-                        return capped_crossings(recorded_points, ref_start_coords, start_normal, s_lo2, s_hi2, start_lat_scale, line_half_len, start_idx)
-
-                    if start_crossings and (end_cross is None or (end_cross and haversine_distance((end_cross["lat"], end_cross["lon"]), ref_end_coords) > args.bbox_margin)):
-                        extended_end: List[Dict[str, Any]] = []
-                        for sc in start_crossings:
-                            extended_end.extend(end_crossings_for_start(sc["idx1"]))
-                        if extended_end:
-                            end_crossings = extended_end
-
-                    if end_crossings and (start_cross is None or (start_cross and haversine_distance((start_cross["lat"], start_cross["lon"]), ref_start_coords) > args.bbox_margin)):
-                        extended_start: List[Dict[str, Any]] = []
-                        for ec in end_crossings:
-                            extended_start.extend(start_crossings_for_end(ec["idx0"]))
-                        if extended_start:
-                            start_crossings = extended_start
-
-                    if (start_cross is None or end_cross is None) or (
-                        (start_cross is not None and haversine_distance((start_cross["lat"], start_cross["lon"]), ref_start_coords) > args.bbox_margin)
-                        or (end_cross is not None and haversine_distance((end_cross["lat"], end_cross["lon"]), ref_end_coords) > args.bbox_margin)
-                    ):
-                        if args.crossing_length_weight >= 0:
-                            length_weight = args.crossing_length_weight
-                        else:
-                            length_weight = max(0.05, min(0.5, args.gps_error_m / max(1.0, ref_distance) * 50.0))
-                        endpoint_weight = args.crossing_endpoint_weight
-                        start_shape_costs: Dict[Tuple[int, int], float] = {}
-                        end_shape_costs: Dict[Tuple[int, int], float] = {}
-                        for sc in start_crossings:
-                            key = (sc["idx0"], sc["idx1"])
-                            start_shape_costs[key] = local_shape_cost(sc, True)
-                        for ec in end_crossings:
-                            key = (ec["idx0"], ec["idx1"])
-                            end_shape_costs[key] = local_shape_cost(ec, False)
-                        best = None
-                        best_in_bounds = None
-                        import bisect as _bis
-                        for sc in start_crossings:
-                            s_idx = sc["idx1"]
-                            lower = rec_cum_dists[s_idx] + ref_distance * (1 - args.candidate_margin)
-                            upper = rec_cum_dists[s_idx] + ref_distance * (1 + args.candidate_margin)
-                            e_lo = _bis.bisect_left(rec_cum_dists, lower, lo=s_idx + 1, hi=len(rec_cum_dists) - 1)
-                            e_hi = _bis.bisect_right(rec_cum_dists, upper, lo=s_idx + 1, hi=len(rec_cum_dists) - 1)
-                            for ec in end_crossings:
-                                e_idx = ec["idx0"]
-                                if e_idx <= s_idx:
-                                    continue
-                                in_window = e_lo <= e_idx <= e_hi
-                                seg_len = rec_cum_dists[e_idx] - rec_cum_dists[s_idx]
-                                length_err = abs(seg_len - ref_distance)
-                                s_diff = haversine_distance((sc["lat"], sc["lon"]), ref_start_coords)
-                                e_diff = haversine_distance((ec["lat"], ec["lon"]), ref_end_coords)
-                                sc_key = (sc["idx0"], sc["idx1"])
-                                ec_key = (ec["idx0"], ec["idx1"])
-                                shape_cost = pair_shape_cost(sc, ec)
-                                shape_cost += start_shape_costs.get(sc_key, float("inf"))
-                                shape_cost += 2.0 * end_shape_costs.get(ec_key, float("inf"))
-                                score = crossing_shape_weight * shape_cost + endpoint_weight * (s_diff + e_diff) + length_weight * length_err
-                                if not in_window:
-                                    score += endpoint_weight * 5.0
-                                if s_diff <= args.bbox_margin and e_diff <= args.bbox_margin:
-                                    in_bounds_score = crossing_shape_weight * shape_cost + length_weight * length_err * 0.2
-                                    if best_in_bounds is None or in_bounds_score < best_in_bounds[0]:
-                                        best_in_bounds = (in_bounds_score, sc, ec)
-                                if best is None or score < best[0]:
-                                    best = (score, sc, ec)
-                        if best_in_bounds is not None:
-                            start_cross, end_cross = best_in_bounds[1], best_in_bounds[2]
-                        elif best is not None:
-                            start_cross, end_cross = best[1], best[2]
-                            # If endpoint proximity still exceeds threshold, try snapping to best end/start crossing.
-                            s_idx = start_cross["idx1"]
-                            e_idx = end_cross["idx0"]
-                            if e_idx <= s_idx:
-                                start_cross = None
-                                end_cross = None
-                            if start_cross and end_cross:
-                                s_diff = haversine_distance((start_cross["lat"], start_cross["lon"]), ref_start_coords)
-                                e_diff = haversine_distance((end_cross["lat"], end_cross["lon"]), ref_end_coords)
-                                if e_diff > args.bbox_margin:
-                                    best_end = None
-                                    for ec in end_crossings:
-                                        e_idx = ec["idx0"]
-                                        if e_idx <= s_idx:
-                                            continue
-                                        seg_len = rec_cum_dists[e_idx] - rec_cum_dists[s_idx]
-                                        length_err = abs(seg_len - ref_distance)
-                                        e_diff = haversine_distance((ec["lat"], ec["lon"]), ref_end_coords)
-                                        score = endpoint_weight * e_diff + length_weight * length_err
-                                        if best_end is None or score < best_end[0]:
-                                            best_end = (score, ec)
-                                    if best_end is not None:
-                                        end_cross = best_end[1]
-                                if s_diff > args.bbox_margin:
-                                    best_start = None
-                                    e_idx = end_cross["idx0"]
-                                    for sc in start_crossings:
-                                        s_idx = sc["idx1"]
-                                        if e_idx <= s_idx:
-                                            continue
-                                        seg_len = rec_cum_dists[e_idx] - rec_cum_dists[s_idx]
-                                        length_err = abs(seg_len - ref_distance)
-                                        s_diff = haversine_distance((sc["lat"], sc["lon"]), ref_start_coords)
-                                        score = endpoint_weight * s_diff + length_weight * length_err
-                                        if best_start is None or score < best_start[0]:
-                                            best_start = (score, sc)
-                                    if best_start is not None:
-                                        start_cross = best_start[1]
-                    # If still out of bounds, prioritize endpoint proximity over length.
-                    if start_cross and end_cross:
-                        s_diff = haversine_distance((start_cross["lat"], start_cross["lon"]), ref_start_coords)
-                        e_diff = haversine_distance((end_cross["lat"], end_cross["lon"]), ref_end_coords)
-                        if e_diff > args.bbox_margin and start_crossings:
-                            s_idx = start_cross["idx1"]
-                            best_end = None
-                            for ec in end_crossings:
-                                e_idx = ec["idx0"]
-                                if e_idx <= s_idx:
-                                    continue
-                                e_diff = haversine_distance((ec["lat"], ec["lon"]), ref_end_coords)
-                                if e_diff > args.bbox_margin:
-                                    continue
-                                score = endpoint_weight * e_diff
-                                if best_end is None or score < best_end[0]:
-                                    best_end = (score, ec)
-                            if best_end is not None:
-                                end_cross = best_end[1]
-                        if s_diff > args.bbox_margin and end_crossings:
-                            e_idx = end_cross["idx0"]
-                            best_start = None
-                            for sc in start_crossings:
-                                s_idx = sc["idx1"]
-                                if e_idx <= s_idx:
-                                    continue
-                                s_diff = haversine_distance((sc["lat"], sc["lon"]), ref_start_coords)
-                                if s_diff > args.bbox_margin:
-                                    continue
-                                score = endpoint_weight * s_diff
-                                if best_start is None or score < best_start[0]:
-                                    best_start = (score, sc)
-                            if best_start is not None:
-                                start_cross = best_start[1]
-                if start_cross:
-                    start_coords = (start_cross["lat"], start_cross["lon"])
-                else:
-                    start_coords = (recorded_points[start_idx]['lat'], recorded_points[start_idx]['lon'])
-                if end_cross:
-                    end_coords = (end_cross["lat"], end_cross["lon"])
-                else:
-                    end_coords = (recorded_points[end_idx - 1]['lat'], recorded_points[end_idx - 1]['lon'])
-                start_d = haversine_distance(start_coords, ref_start_coords)
-                end_d = haversine_distance(end_coords, ref_end_coords)
-                return start_coords, end_coords, start_d, end_d, start_cross, end_cross
-
-            selected_window, crossing_metrics, restored_crossings = select_crossing_window(
-                (final_start, final_end), (orig_start, orig_end),
-                compute_crossings_and_diffs, args.bbox_margin)
-            if restored_crossings:
-                final_start, final_end = selected_window
-                used_fallback = True
-                logging.info("Restored original DTW candidate for '%s' at [%d,%d): additional crossing retained within configured caps.",
-                             seg_filename, final_start, final_end)
-            def evaluate_interval(window, metrics):
-                _, _, start_diff, end_diff, start_crossing, end_crossing = metrics
-                interval = shape_interval(recorded_points, rec_cum_dists, *window, start_crossing, end_crossing)
-                if interval is None:
-                    return None, "invalid boundary interval"
-                ratio = (interval.finish_m - interval.start_m) / ref_distance if ref_distance > 0 else math.inf
-                if args.min_length_ratio > 0 and ratio < args.min_length_ratio:
-                    return None, f"length ratio {ratio:.3f} below min {args.min_length_ratio:.3f}"
-                aligned = max(start_diff, end_diff) <= args.bbox_margin
-                if not args.allow_length_mismatch and not aligned and abs(ratio - 1.0) > args.candidate_margin:
-                    return None, f"length ratio {ratio:.3f} outside candidate margin"
-                if not aligned and not args.skip_endpoint_checks:
-                    return None, "endpoint deviation"
-                return interval, None
-
-            interval, reason = evaluate_interval(selected_window, crossing_metrics)
-            if interval is None and selected_window != (orig_start, orig_end):
-                selected_window = orig_start, orig_end
-                crossing_metrics = compute_crossings_and_diffs(*selected_window)
-                interval, reason = evaluate_interval(selected_window, crossing_metrics)
-            if interval is None:
-                logging.info("Rejected DTW winner for '%s' at [%d,%d): %s.",
-                             seg_filename, *selected_window, reason)
+        for part_number, (offset, stop) in enumerate(parts, 1):
+            if stop - offset < 2:
                 continue
-            _, _, start_diff, end_diff, start_crossing, end_crossing = crossing_metrics
-            final_start, final_end = interval.start, interval.end
-            detected_distance = interval.finish_m - interval.start_m
-            logging.info("Detected start for '%s' is %.2f m from ref start (limit: %.2f m).",
-                         seg_filename, start_diff, args.bbox_margin)
-            logging.info("Detected end for '%s' is %.2f m from ref end (limit: %.2f m).",
-                         seg_filename, end_diff, args.bbox_margin)
-            logging.info("Detected segment length for '%s' is %.2f m; Reference segment length is %.2f m.",
-                         seg_filename, detected_distance, ref_distance)
-            start_time = recorded_points[final_start].get("time")
-            end_time = recorded_points[final_end - 1].get("time")
-            if start_time and end_time:
-                raw_delta = (end_time - start_time).total_seconds()
-                logging.info("Segment timestamps for '%s': start_idx=%d time=%s end_idx=%d time=%s raw_delta=%.2f",
-                             seg_filename, final_start, start_time, final_end - 1, end_time, raw_delta)
-            if start_crossing and end_crossing and start_crossing.get("time") and end_crossing.get("time"):
-                crossing_delta = (end_crossing["time"] - start_crossing["time"]).total_seconds()
-                logging.info("Crossing timestamps for '%s': start=%s end=%s delta=%.2f",
-                             seg_filename, start_crossing["time"], end_crossing["time"], crossing_delta)
-            if start_crossing and start_crossing.get("interp"):
-                s_idx0 = start_crossing.get("idx0")
-                s_idx1 = start_crossing.get("idx1")
-                if s_idx0 is not None and s_idx1 is not None:
-                    s_t0 = recorded_points[s_idx0].get("time")
-                    s_t1 = recorded_points[s_idx1].get("time")
-                    logging.info("Start interpolation for '%s': idx0=%d time0=%s idx1=%d time1=%s interp_time=%s",
-                                 seg_filename, s_idx0, s_t0, s_idx1, s_t1, start_crossing.get("time"))
-            if end_crossing and end_crossing.get("interp"):
-                e_idx0 = end_crossing.get("idx0")
-                e_idx1 = end_crossing.get("idx1")
-                if e_idx0 is not None and e_idx1 is not None:
-                    e_t0 = recorded_points[e_idx0].get("time")
-                    e_t1 = recorded_points[e_idx1].get("time")
-                    logging.info("Finish interpolation for '%s': idx0=%d time0=%s idx1=%d time1=%s interp_time=%s",
-                                 seg_filename, e_idx0, e_t0, e_idx1, e_t1, end_crossing.get("time"))
-            if args.final_xtrack_p95_m > 0 or args.final_xtrack_max_m > 0:
-                p95, xmax = compute_xtrack_stats(
-                    recorded_points, ref_points, lat_scale_ref, final_start, final_end,
-                    sample_max=args.final_xtrack_samples, ref_index=ref_index
-                )
-                if p95 is not None and xmax is not None:
-                    logging.info("Final xtrack for '%s': p95=%.2f m, max=%.2f m.",
-                                 seg_filename, p95, xmax)
-                    if args.final_xtrack_p95_m > 0 and p95 > args.final_xtrack_p95_m:
-                        logging.warning("Rejected match for '%s': xtrack p95 %.2f m exceeds %.2f m.",
-                                        seg_filename, p95, args.final_xtrack_p95_m)
-                        logging.info("Rejected DTW winner for '%s' at [%d,%d): xtrack p95 gate.",
-                                     seg_filename, final_start, final_end)
-                        continue
-                    if args.final_xtrack_max_m > 0 and xmax > args.final_xtrack_max_m:
-                        logging.warning("Rejected match for '%s': xtrack max %.2f m exceeds %.2f m.",
-                                        seg_filename, xmax, args.final_xtrack_max_m)
-                        logging.info("Rejected DTW winner for '%s' at [%d,%d): xtrack max gate.",
-                                     seg_filename, final_start, final_end)
-                        continue
-            time_seconds = None
-            if interval.start_time is not None and interval.finish_time is not None:
-                time_seconds = (interval.finish_time - interval.start_time).total_seconds()
-                if time_seconds < 0:
-                    time_seconds = None
-            time_str = str(datetime.timedelta(seconds=int(time_seconds))) if time_seconds is not None else "N/A"
-            for (prev_s, prev_e) in accepted_windows:
-                overlap = max(0, min(final_end, prev_e) - max(final_start, prev_s))
-                if overlap <= 0:
-                    continue
-                denom = min(prev_e - prev_s, final_end - final_start)
-                if denom > 0 and overlap / denom > 0.9:
-                    logging.info("Skipping near-duplicate match for '%s' at [%d,%d].", seg_filename, final_start, final_end)
-                    logging.info("Rejected DTW winner for '%s' at [%d,%d): near-duplicate overlap.",
-                                 seg_filename, final_start, final_end)
-                    break
-            else:
-                accepted_windows.append((final_start, final_end))
-                all_accepted_windows.append((final_start, final_end))
-                match_num = len(results) + 1
-                result = {
-                    "match_num": match_num,
-                    "segment": seg_filename,
-                    "start_index": final_start,
-                    "end_index": final_end,
-                    "start_cross_idx0": start_crossing.get("idx0") if start_crossing else None,
-                    "start_cross_idx1": start_crossing.get("idx1") if start_crossing else None,
-                    "end_cross_idx0": end_crossing.get("idx0") if end_crossing else None,
-                    "end_cross_idx1": end_crossing.get("idx1") if end_crossing else None,
-                    "start_cross_interp": bool(start_crossing.get("interp")) if start_crossing else False,
-                    "end_cross_interp": bool(end_crossing.get("interp")) if end_crossing else False,
-                    "ref_distance": ref_distance,
-                    "detected_distance": detected_distance,
-                    "dtw_avg": dtw_avg,
-                    "time_seconds": time_seconds,
-                    "time_str": time_str,
-                    "ref_start": f"({ref_start_coords[0]:.6f}, {ref_start_coords[1]:.6f})",
-                    "ref_end": f"({ref_end_coords[0]:.6f}, {ref_end_coords[1]:.6f})",
-                    "start_diff": start_diff,
-                    "end_diff": end_diff,
-                    "start_crossing": start_crossing,
-                    "end_crossing": end_crossing
-                }
-                results.append(result)
-                logging.info("Segment %s: indices (%d, %d), ref_dist=%.2f m, detected_dist=%.2f m, dtw_avg=%.2f, time=%s, start_diff=%.2f m, end_diff=%.2f m",
-                             seg_filename, final_start, final_end, ref_distance, detected_distance, dtw_avg, time_str, start_diff, end_diff)
-                if args.export_gpx:
-                    export_filename = f"{os.path.splitext(args.export_gpx_file)[0]}_{seg_filename}_match{match_num}.gpx"
-                    export_match_bundle(
-                        result,
-                        recorded_points,
-                        ref_points,
-                        args.recorded,
-                        seg_filename,
-                        export_filename,
-                        args.bbox_margin,
-                        match_num,
-                        args.line_length_m,
-                    )
+            match_shape_part(recorded_points[offset:stop], rec_cum_dists[offset:stop],
+                             recorded_points, offset, part_number, parts, ref_points,
+                             seg_filename, args, results, all_accepted_windows)
     if results:
         if args.group_by_segment:
             results.sort(key=lambda r: (r["segment"], r["start_index"], -(r["end_index"] - r["start_index"])))
@@ -3368,6 +3402,15 @@ def main() -> None:
                 unmatched_windows.append((cursor, n_points))
         else:
             unmatched_windows.append((0, n_points))
+        if len(parts) > 1:
+            boundaries = [part[1] for part in parts]
+            split_windows = []
+            for start, end in unmatched_windows:
+                first = bisect.bisect_right(boundaries, start)
+                last = bisect.bisect_left(boundaries, end)
+                edges = [start, *boundaries[first:last], end]
+                split_windows.extend(zip(edges, edges[1:]))
+            unmatched_windows = split_windows
         if unmatched_windows:
             export_unmatched_segments(
                 recorded_points,

@@ -36,3 +36,17 @@ class ShapeBoundaryTests(unittest.TestCase):
         rows = match([[-5, *range(0, 201, 5), 350]])
         self.assertEqual(len(rows), 1)
         self.assertEqual(rows[0][3], '199.78')
+
+    def test_explicit_break_blocks_shape(self):
+        first = [-5, *range(0, 21, 5)]
+        second = range(180, 206, 5)
+        self.assertEqual(match([first, second]), [])
+        self.assertEqual(len(match([[*first, *second]])), 1)
+
+    def test_second_part_indices(self):
+        second = range(-5, 206, 5)
+        standalone = match([second], range(0, 201, 5), '-v')[0]
+        shifted = match([[-1000, -900], second], range(0, 201, 5), '-v')[0]
+        self.assertEqual([int(v) for v in shifted[2:8]],
+                         [int(v) + 2 for v in standalone[2:8]])
+        self.assertEqual(shifted[8:], standalone[8:])

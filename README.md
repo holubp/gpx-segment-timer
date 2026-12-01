@@ -477,3 +477,6 @@ Petr Holub
 Shape-mode distance is measured between the selected start and finish events.
 If a crossing is unavailable, the corresponding selected sample supplies the
 boundary. GPX exports include the original points that bracket each crossing.
+
+Shape matching stays within each recorded GPX track segment. Unmatched exports
+also split at track segment boundaries.

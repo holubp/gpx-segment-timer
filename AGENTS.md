@@ -146,7 +146,7 @@
 - New versions must be tested on reference data and verified that it does not compromise performance 
 
 ## Configuration & Data Tips
-- GPX inputs can contain multiple tracks/segments; the script flattens them into point lists.
+- GPX inputs can contain multiple tracks and segments. Shape matching and unmatched exports preserve explicit recording breaks while reporting global sample indices. Marker mode retains flattened recording semantics.
 - Use `--dump-candidates-gpx` to debug candidate selection and `--export-gpx` to inspect matches visually.
 
 ## Shape interval measurements
