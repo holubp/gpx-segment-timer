@@ -43,21 +43,26 @@ from shape_spatial import PolylineIndex
 
 OVERALL_BBOX_FACTOR = 3.33
 
-def log_gpx_input_stats(filepath: str, label: str) -> None:
+def read_gpx(filepath: str, stats_label: Optional[str] = None) -> gpxpy.gpx.GPX:
+    """Parse a GPX input once and report track statistics when requested."""
     try:
-        with open(filepath, "r", encoding="utf-8") as f:
-            gpx = gpxpy.parse(f)
-        num_tracks = len(gpx.tracks)
+        with open(filepath, "r", encoding="utf-8") as handle:
+            gpx = gpxpy.parse(handle)
+    except Exception as exc:
+        if stats_label is not None:
+            logging.warning("Failed to parse %s for stats: %s", filepath, exc)
+        raise
+    if stats_label is not None and logging.getLogger().isEnabledFor(logging.INFO):
         details = []
-        total_pts = 0
-        for t_idx, trk in enumerate(gpx.tracks, 1):
-            pts_in_track = sum(len(seg.points) for seg in trk.segments)
-            total_pts += pts_in_track
-            details.append(f"track{t_idx}={pts_in_track} pts in {len(trk.segments)} segs")
-        if logging.getLogger().isEnabledFor(logging.INFO):
-            logging.info("%s GPX stats: %d track(s), %d total points (%s)", label, num_tracks, total_pts, "; ".join(details))
-    except Exception as ex:
-        logging.warning("Failed to parse %s for stats: %s", filepath, ex)
+        total_points = 0
+        for index, track in enumerate(gpx.tracks, 1):
+            count = sum(len(segment.points) for segment in track.segments)
+            total_points += count
+            details.append(f"track{index}={count} pts in {len(track.segments)} segs")
+        logging.info("%s GPX stats: %d track(s), %d total points (%s)",
+                     stats_label, len(gpx.tracks), total_points, "; ".join(details))
+    return gpx
+
 
 def export_candidate_runs_to_gpx(recorded_points: List[Dict[str, Any]],
                                  runs_and_candidates: List[Tuple[int, Tuple[int,int], List[Tuple[int,int]]]],
@@ -149,21 +154,12 @@ def haversine_distance(p1: Tuple[float, float], p2: Tuple[float, float]) -> floa
     c = 2 * math.atan2(math.sqrt(a), math.sqrt(1-a))
     return radius * c
 
-def load_gpx_points(filepath: str) -> List[Dict[str, Any]]:
-    """Parse a GPX file and return a list of point dictionaries with keys 'lat', 'lon', and 'time'."""
-    points: List[Dict[str, Any]] = []
-    with open(filepath, "r", encoding="utf-8") as f:
-        gpx = gpxpy.parse(f)
-    for track in gpx.tracks:
-        for segment in track.segments:
-            for point in segment.points:
-                points.append({
-                    'lat': point.latitude,
-                    'lon': point.longitude,
-                    'time': point.time
-                })
+def load_gpx_points(filepath: str, stats_label: Optional[str] = None) -> List[Dict[str, Any]]:
+    """Read GPX track points in original order."""
+    points = _flatten_track_points_from_gpx(read_gpx(filepath, stats_label))
     logging.debug("Loaded %d points from %s.", len(points), filepath)
     return points
+
 
 def _normalize_marker_name(name: Optional[str]) -> str:
     if not name:
@@ -297,9 +293,7 @@ def load_reference_definitions(folder: str) -> Dict[str, Dict[str, Any]]:
     for filename in os.listdir(folder):
         if filename.lower().endswith('.gpx'):
             filepath = os.path.join(folder, filename)
-            log_gpx_input_stats(filepath, f"Reference {filename}")
-            with open(filepath, "r", encoding="utf-8") as f:
-                gpx = gpxpy.parse(f)
+            gpx = read_gpx(filepath, f"Reference {filename}")
             shape_points = _flatten_track_points_from_gpx(gpx)
             named_markers, marker_warnings = _extract_named_marker_points(gpx)
             named_lines, line_warnings = _extract_named_lines(gpx)
@@ -2626,8 +2620,7 @@ def main() -> None:
     if args.verbose:
         log_config(args, "Initial")
     logging.info("Loading recorded track: %s", args.recorded)
-    log_gpx_input_stats(args.recorded, "Recorded")
-    recorded_points = load_gpx_points(args.recorded)
+    recorded_points = load_gpx_points(args.recorded, stats_label="Recorded")
     if not recorded_points:
         logging.error("No points found in recorded GPX file: %s", args.recorded)
         return

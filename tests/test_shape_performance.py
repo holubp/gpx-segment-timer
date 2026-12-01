@@ -21,3 +21,11 @@ class ShapePerformanceTests(unittest.TestCase):
             index = PolylineIndex(polyline)
             for x, y in queries:
                 self.assertEqual(index.distance(x, y), timer.point_to_polyline_distance_xy(x, y, polyline))
+
+    def test_one_parse_for_recording_with_statistics(self):
+        from unittest.mock import patch
+
+        with patch.object(timer.gpxpy, 'parse', wraps=timer.gpxpy.parse) as parse:
+            points = timer.load_gpx_points(str(ROOT / 'example.gpx'), stats_label='Recorded')
+        self.assertEqual(len(points), 10115)
+        self.assertEqual(parse.call_count, 1)
