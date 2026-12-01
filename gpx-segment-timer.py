@@ -113,10 +113,19 @@ def enforce_single_passage(recorded_points, start_idx, end_idx, ref_start_coords
         return False
     first, leave = starts[0]
     arrive, last = finishes[0]
-    edge_window = max(1, int(edge_frac * len(points)))
-    middle = len(points) // 2
-    return (first <= edge_window and len(points) - 1 - last <= edge_window
-            and leave < middle <= arrive and leave < arrive)
+    cumulative = [0.]
+    for a, b in zip(points, points[1:]):
+        cumulative.append(cumulative[-1] + haversine_distance(
+            (a["lat"], a["lon"]), (b["lat"], b["lon"])))
+
+    def distance_at(position):
+        left = min(int(position), len(points) - 2)
+        return cumulative[left] + (position - left) * (cumulative[left + 1] - cumulative[left])
+
+    length = cumulative[-1]
+    edge_m = edge_frac * length
+    return (distance_at(first) <= edge_m and length - distance_at(last) <= edge_m
+            and distance_at(leave) < length / 2 <= distance_at(arrive) and leave < arrive)
 
 
 def single_passage_eligible(ref_points, radius_m, edge_frac):
@@ -1875,8 +1884,7 @@ def shape_boundary_seeds(points, anchor, normal, bbox, half_line_m, lat_scale):
     return [event for event in find_line_crossings(
         points, anchor, normal, 0, len(points), lat_scale, half_line_m)
         if point_in_bbox(event, bbox)
-        and not point_in_bbox(points[event["idx0"]], bbox)
-        and not point_in_bbox(points[event["idx1"]], bbox)]
+        and not all(point_in_bbox(points[event[k]], bbox) for k in ("idx0", "idx1"))]
 
 
 def coverage_stations(ref_points, lat_scale_ref, origin):
@@ -2105,6 +2113,11 @@ def find_all_segment_matches(recorded_points: List[Dict[str, Any]],
                 sample_index = event[key]
                 edge = rec_cum_dists[event["idx1"]] - rec_cum_dists[event["idx0"]]
                 bracket_offset = event["fraction"] if key == "idx0" else 1. - event["fraction"]
+                # Keep the outer export bracket, but an in-box inner fix is
+                # also a valid center for the capped crossing search.
+                inner = event["idx1" if key == "idx0" else "idx0"]
+                if point_in_bbox(recorded_points[inner], bbox):
+                    bracket_offset = min(bracket_offset, 1. - bracket_offset)
                 if edge * bracket_offset <= crossing_cap_m + 1e-6:
                     membership[sample_index] = True
                     events[sample_index] = event
@@ -2726,7 +2739,6 @@ def match_shape_part(recorded_points, rec_cum_dists, full_recording, offset,
             if args.no_refinement:
                 logging.info("Skipping refinement for [%d,%d).", orig_start, orig_end)
                 final_start, final_end = start_idx, end_idx
-                used_fallback = False
             else:
                 grid_start, grid_end = refine_boundaries_iteratively(
                         recorded_points, start_idx, end_idx,
@@ -2742,11 +2754,9 @@ def match_shape_part(recorded_points, rec_cum_dists, full_recording, offset,
                     recorded_points, grid_end - 1, ref_end_sub, L, args.endpoint_window_end, False,
                     shape_mode, lat_scale_ref, ref_end_coords, spatial_weight, rec_cum_dists, recorded_distance_sampler, endpoint_context_m) + 1
                 # Fallback if refinement breaks monotonicity/length
-                used_fallback = False
                 if final_end <= final_start:
                     logging.warning("Refinement produced end<=start for '%s'; falling back to original candidate [%d,%d).", seg_filename, orig_start, orig_end)
                     final_start, final_end = orig_start, orig_end
-                    used_fallback = True
 
             def compute_crossings_and_diffs(start_idx: int, end_idx: int) -> Tuple[Tuple[float, float], Tuple[float, float], float, float, Optional[Dict[str, Any]], Optional[Dict[str, Any]]]:
                 def capped_crossings(points, anchor, normal, left, right, scale, half_len, center):
@@ -3015,12 +3025,13 @@ def match_shape_part(recorded_points, rec_cum_dists, full_recording, offset,
                 end_d = haversine_distance(end_coords, ref_end_coords)
                 return start_coords, end_coords, start_d, end_d, start_cross, end_cross
 
+            refined_window = final_start, final_end
+            original_window = orig_start, orig_end
             selected_window, crossing_metrics, restored_crossings = select_crossing_window(
-                (final_start, final_end), (orig_start, orig_end),
+                refined_window, original_window,
                 compute_crossings_and_diffs, args.bbox_margin)
             if restored_crossings:
                 final_start, final_end = selected_window
-                used_fallback = True
                 logging.info("Restored original DTW candidate for '%s' at [%d,%d): additional crossing retained within configured caps.",
                              seg_filename, final_start, final_end)
             def with_sparse_events(metrics):
@@ -3102,8 +3113,11 @@ def match_shape_part(recorded_points, rec_cum_dists, full_recording, offset,
                 return interval, None
 
             interval, reason = evaluate_interval(selected_window, crossing_metrics)
-            if interval is None and selected_window != (orig_start, orig_end):
-                selected_window = orig_start, orig_end
+            alternate = refined_window if selected_window == original_window else original_window
+            if interval is None and selected_window != alternate:
+                logging.info("Final validation rejected [%d,%d) for '%s' (%s); trying [%d,%d).",
+                             *selected_window, seg_filename, reason, *alternate)
+                selected_window = alternate
                 crossing_metrics = compute_crossings_and_diffs(*selected_window)
                 interval, reason = evaluate_interval(selected_window, crossing_metrics)
             if interval is None:
@@ -3329,7 +3343,7 @@ def main() -> None:
     parser.add_argument("--passage-radius", type=float, default=30.0,
                         help="Radius in meters for start/end buffers used by --single-passage (defaults close to bbox-margin).")
     parser.add_argument("--passage-edge-frac", type=float, default=0.10,
-                        help="How close to the segment edges the start/end buffer touches must occur (fraction of point count).")
+                        help="How close to the segment edges the start/end buffer touches must occur (fraction of traveled distance).")
     parser.add_argument("--iterative-window-start", type=float, default=None,
                         help="Start search radius in meters (preset default: loose/loosest 200; others 50).")
     parser.add_argument("--iterative-window-end", type=float, default=None,

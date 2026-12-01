@@ -107,6 +107,8 @@
   - Refinement must not discard original same-reference DTW crossing events: restore the original candidate only when its observed ends strictly contain the refined observed ends, within the same caps and endpoint margins. Require forward fractional-sample order; use original sample boundaries only for unobserved ends. Do not widen caps or share/relabel candidate pools to recover missing events.
   - Keep the debug tool's crossing cap consistent with the matcher. Log meter limits with an explicit `_m` key; do not reinterpret old point-based log values as meters.
 
+- For shape discovery, a crossing can add its outer bracketing fix even when the inner fix is already in the endpoint box. Use interpolated distance for discovery. Apply the crossing cap from the outer bracket or a nearer in-box fix on the same edge. For final acceptance, keep both original and refined windows available when either fails a final gate. Evaluate passage edge fractions and the halfway position in along-track meters.
+
 ## Testing Guidelines
 - The test framework is driven by `tests/manifest.json` and executed via `tests/run_tests.py`.
 - Data layout:

@@ -153,6 +153,25 @@ class ShapeBoundaryTests(unittest.TestCase):
         rows = match([[-20, 120, -20, 120]], range(0, 101, 5))
         self.assertEqual(len(rows), 2)
 
+    def test_refined_interval_survives_rejected_restoration(self):
+        ref = range(0, 101, 5)
+        xml = gpx([ref]).replace('lat="0"', f'lat="{3 / 111320}"', 1)
+        rows = match([], ref, '--candidate-margin', '.02', '--crossing-window-max', '0',
+                     '--final-xtrack-max-m', '1', recording_xml=xml)
+        self.assertEqual([row[3] for row in rows], ['94.89'])
+
+    def test_single_passage_across_one_edge(self):
+        for fixes in ([-20, 120], [-20, 50, 120]):
+            with self.subTest(fixes=fixes):
+                rows = match([fixes], range(0, 101, 5), '--single-passage')
+                self.assertEqual([row[3] for row in rows], ['99.89'])
+
+    def test_crossing_with_one_bracket_in_endpoint_box(self):
+        for outer, inner in ((13, 11.9), (13, 13), (25, 11.9), (11.9, 25)):
+            with self.subTest(outer=outer, inner=inner):
+                rows = match([[-outer, inner, 100 - inner, 100 + outer]], range(0, 101, 5))
+                self.assertEqual([row[3] for row in rows], ['99.89'])
+
     def test_sparse_crossing_obeys_cap(self):
         rows = match([[-20, 20, 100, 180, 220]], range(0, 201, 5),
                      '--crossing-window-max', '0')
@@ -211,6 +230,30 @@ class ShapeBoundaryTests(unittest.TestCase):
                 timer.main()
             self.assertTrue(output.called)
             self.assertEqual(len(output.call_args.args[0]), 1)
+
+    def test_debug_pair_score_for_two_crossings_on_one_edge(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            refs = root / 'refs'
+            refs.mkdir()
+            def oblique(xs, offset):
+                xml = gpx([xs])
+                for x in xs:
+                    lon = x / 111320
+                    lat = (0.3 * x + offset) / 111320
+                    xml = xml.replace(f'lat="0" lon="{lon}"', f'lat="{lat}" lon="{lon}"')
+                return xml
+            (refs / 'line.gpx').write_text(oblique(range(0, 101, 5), 0))
+            recording = root / 'recorded.gpx'
+            recording.write_text(oblique([-15, 115], -2))
+            subprocess.run([sys.executable, '-B', str(ROOT / 'gpx-segment-timer.py'),
+                            '-r', str(recording), '-f', str(refs), '--export-gpx',
+                            '--export-gpx-file', str(root / 'bundle.gpx')],
+                           capture_output=True, check=True)
+            export = next(root.glob('bundle_*'))
+            debug = subprocess.run([sys.executable, '-B', str(ROOT / 'tools/debug_match_metrics.py'),
+                                    str(export)], capture_output=True, text=True, check=True)
+            self.assertIn('pair_shape_dtw_avg=0.000', debug.stdout)
 
     def test_candidate_dump_indices_are_global(self):
         import xml.etree.ElementTree as ET

@@ -69,9 +69,9 @@ def _select_match_track(tracks: List[gpxpy.gpx.GPXTrack]) -> gpxpy.gpx.GPXTrack:
 def _event_clipped_points(tracks, match_points):
     """Use the selected crossing coordinates exported with the matched slice."""
     if len(match_points) < 2:
-        return match_points, "raw slice"
+        return match_points, {}
     points = list(match_points)
-    has_crossing = False
+    events = {}
     for name, index in (("start crossing", 0), ("finish crossing", -1)):
         track = next((item for item in tracks if item.name == name), None)
         if track is None:
@@ -79,11 +79,13 @@ def _event_clipped_points(tracks, match_points):
         crossing = [point for segment in track.segments for point in segment.points]
         if len(crossing) not in (1, 3) or any(
                 "trap midpoint" in (point.description or "") for point in crossing):
-            return match_points, "raw slice"
+            return match_points, {}
         point = crossing[len(crossing) // 2]
         points[index] = dict(lat=point.latitude, lon=point.longitude, time=point.time)
-        has_crossing = True
-    return points, "exported events" if has_crossing else "raw slice"
+        left = 0 if index == 0 else len(points) - 2
+        events[name] = dict(points[index], idx0=left, idx1=left + 1,
+                            fraction=0. if index == 0 else 1., interp=len(crossing) == 3)
+    return points, events
 
 
 def _report_coverage(mod, reference, points, radius, label):
@@ -196,32 +198,14 @@ def _find_min_window_for_crossings(mod: Any,
     return max(0, base_start - start_extra), min(len(recorded_points), base_end + end_extra), start_extra, end_extra
 
 
-def _shape_cost(mod: Any,
-                points: List[Dict[str, Any]],
-                ref_shape: List[Tuple[float, ...]],
-                start_idx: int,
-                end_idx: int,
-                shape_mode: str,
-                lat_scale_ref: float,
-                resample_count: int) -> Optional[float]:
-    if end_idx - start_idx < 2:
-        return None
-    segment = points[start_idx:end_idx]
-    candidate_resampled = mod.resample_points(segment, resample_count)
-    cand_shape = mod.build_shape_sequence(candidate_resampled, shape_mode, lat_scale_ref)
-    if not cand_shape or not ref_shape:
-        return None
-    dtw_distance, _ = mod.fastdtw(cand_shape, ref_shape, dist=mod._DTW_DISTANCE_FN)
-    return dtw_distance / max(1, len(ref_shape))
-
-
 def _compute_metrics(mod: Any,
                      ref_points: List[Dict[str, Any]],
                      match_points: List[Dict[str, Any]],
                      args: argparse.Namespace,
                      resample_override: Optional[int] = None,
                      crossing_edge_window_pts_override: Optional[int] = None,
-                     crossing_L_override: Optional[int] = None) -> Dict[str, Any]:
+                     crossing_L_override: Optional[int] = None,
+                     exported_events=None) -> Dict[str, Any]:
     def build_cum(points: List[Dict[str, Any]]) -> List[float]:
         cum = [0.0]
         for i in range(1, len(points)):
@@ -259,6 +243,16 @@ def _compute_metrics(mod: Any,
         edge_window_s=args.crossing_edge_window_s,
         expanded_start_m=expanded_start_m, expanded_end_m=expanded_end_m)
 
+    if exported_events:
+        # The GPX stores the selected events. Re-intersecting a rounded
+        # endpoint can lose a crossing on the very edge used for clipping.
+        start_cross = exported_events.get("start crossing", start_cross)
+        end_cross = exported_events.get("finish crossing", end_cross)
+        for chosen, candidates in ((start_cross, start_crossings), (end_cross, end_crossings)):
+            if chosen and not any(abs(mod.event_position(event) - mod.event_position(chosen)) < 1e-8
+                                  for event in candidates):
+                candidates.append(chosen)
+
     ref_start = (ref_points[0]["lat"], ref_points[0]["lon"]) if ref_points else (0.0, 0.0)
     ref_end = (ref_points[-1]["lat"], ref_points[-1]["lon"]) if ref_points else (0.0, 0.0)
     start_diff = mod.haversine_distance((start_cross["lat"], start_cross["lon"]), ref_start) if start_cross else None
@@ -294,12 +288,14 @@ def _compute_metrics(mod: Any,
     end_shape_cost = local_cost(end_cross, False)
     pair_shape_cost = None
     if start_cross and end_cross:
-        s_idx = start_cross["idx1"]
-        e_idx = end_cross["idx0"]
-        pair_resample = max(3, int(0.6 * resample_count))
-        pair_resample = min(pair_resample, resample_count)
-        ref_pair_shape = mod.build_shape_sequence(mod.resample_points(ref_points, pair_resample), args.shape_mode, lat_scale_ref)
-        pair_shape_cost = _shape_cost(mod, match_points, ref_pair_shape, s_idx, e_idx + 1, args.shape_mode, lat_scale_ref, pair_resample)
+        interval = mod.shape_interval(match_points, match_cum, 0, len(match_points), start_cross, end_cross)
+        if interval is not None:
+            pair_resample = min(resample_count, max(3, int(0.6 * resample_count)))
+            ref_pair_shape = mod.build_shape_sequence(
+                mod.resample_points(ref_points, pair_resample), args.shape_mode, lat_scale_ref)
+            pair_shape_cost, _ = mod.score_shape_window(
+                mod.shape_interval_points(match_points, interval), ref_pair_shape, ref_distance,
+                pair_resample, args.shape_mode, lat_scale_ref, dtw_dist, 0.)
 
     xtrack_p95 = None
     xtrack_max = None
@@ -676,7 +672,8 @@ def main() -> None:
         else:
             print("Recorded GPX provided but no seg_indices in log metrics; skipping recorded window.")
 
-    clipped_points, coverage_label = _event_clipped_points(tracks, match_points)
+    clipped_points, exported_events = _event_clipped_points(tracks, match_points)
+    coverage_label = "exported events" if exported_events else "raw slice"
     base_metrics = _compute_metrics(
         mod,
         ref_points,
@@ -685,6 +682,7 @@ def main() -> None:
         resample_override=resample_override,
         crossing_edge_window_pts_override=crossing_edge_window_pts_override,
         crossing_L_override=crossing_L_override,
+        exported_events=exported_events,
     )
     _print_metrics(f"Reference (from GPX, {coverage_label}):", base_metrics)
     _report_coverage(mod, ref_points, clipped_points, args.report_ordered_coverage_m, coverage_label)

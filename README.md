@@ -485,10 +485,14 @@ Shape discovery can use an interpolated crossing between two sparse fixes.
 When several crossings are plausible, direction and local shape help select a
 forward pair. The optional single-passage check applies to references with
 separate endpoint buffers and no self-intersections or required re-entries.
+It checks the order of buffer visits by distance along the recording,
+including when both crossings fall between the same two GPS fixes.
 
 The verbose trace shows discovery and final DTW scores separately. The table
 uses the final score. Shape acceptance checks the selected interval after
-crossing refinement and can try the next candidate from the same start visit.
+crossing refinement. If the preferred boundary window fails a final check,
+the matcher tests the other window (original or refined) before trying the
+next candidate from the same start visit.
 Verbose gap statistics describe the longest recorded edge and the longest
 positive timestamp gap inside the matched window.
 

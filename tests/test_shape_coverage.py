@@ -97,6 +97,11 @@ class CoverageTests(unittest.TestCase):
                         self.assertAlmostEqual(result['distance_m'], 280., delta=.4)
                         self.assertFalse(result['baseline_eligible'])
 
+    def test_trial_excludes_reverse_only_pairs(self):
+        from tools.evaluate_shape_recovery import evaluate_pairs
+        rec = [(5, 0), (-5, 0), (110, 300), (105, 0), (95, 0)]
+        self.assertEqual(evaluate_pairs([(0, 0), (100, 0)], rec, 10.), [])
+
     def test_trial_retains_overlapping_single_and_double_laps(self):
         from tools.evaluate_shape_recovery import generated_cases, evaluate_pairs
 

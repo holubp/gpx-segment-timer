@@ -103,7 +103,7 @@ def evaluate_pairs(reference, recording, radius):
         found = timer.find_line_crossings(points, anchor, normal, 0, len(points), latitude, radius)
         if end:
             normal = -normal[0], -normal[1]
-        return timer.prefer_forward_crossings(points, found, anchor, normal, latitude)
+        return timer.prefer_forward_crossings(points, found, anchor, normal, latitude, require_forward=True)
 
     rows = []
     finish_events = events(True)
