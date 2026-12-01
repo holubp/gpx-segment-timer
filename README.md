@@ -491,3 +491,15 @@ uses the final score. Shape acceptance checks the selected interval after
 crossing refinement and can try the next candidate from the same start visit.
 Verbose gap statistics describe the longest recorded edge and the longest
 positive timestamp gap inside the matched window.
+
+Use `--report-ordered-coverage-m 10` to see whether a match visits the
+reference checkpoints in order within 10 m. The matcher reports this on
+stderr. The debug script accepts the same option and reports the result for
+each reference on the exported match interval. The report includes the
+smallest usable radius and the longest unsupported span along the reference.
+Coverage reporting is off by default and has no effect on match selection.
+
+The local DTW threshold applies during candidate discovery. Set
+`--enforce-final-dtw-window` to also apply it after crossing refinement.
+This extra gate is off by default. Check the final score in the verbose
+trace before enabling it with a tight threshold.

@@ -33,3 +33,44 @@ class CoverageTests(unittest.TestCase):
         report = ordered_coverage(stations, [(0., 0.), (32., 0.)], 10.)
         self.assertEqual((report.first_failed_m, report.longest_failed_m), (16., 8.))
         self.assertEqual((report.failed_start_m, report.failed_end_m), (12., 20.))
+
+    def test_coverage_report_is_observational(self):
+        import subprocess
+        import sys
+        import tempfile
+        from pathlib import Path
+        from test_shape_boundaries import ROOT, gpx
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            refs = root / 'refs'
+            refs.mkdir()
+            (refs / 'line.gpx').write_text(gpx([range(0, 201, 5)]))
+            recording = root / 'recorded.gpx'
+            recording.write_text(gpx([range(-8, 211, 7)]))
+            bundle = root / 'bundle.gpx'
+            cmd = [sys.executable, '-B', str(ROOT / 'gpx-segment-timer.py'),
+                   '-r', str(recording), '-f', str(refs),
+                   '--export-gpx', '--export-gpx-file', str(bundle)]
+            baseline = subprocess.run(cmd, capture_output=True, text=True, check=True)
+            export = next(root.glob('bundle_*'))
+            expected_gpx = export.read_bytes()
+            report = subprocess.run([*cmd, '--report-ordered-coverage-m', '10'],
+                                    capture_output=True, text=True, check=True)
+            self.assertEqual(report.stdout, baseline.stdout)
+            self.assertEqual(export.read_bytes(), expected_gpx)
+            self.assertIn('required_radius_m=0.00', report.stderr)
+            debug = subprocess.run([sys.executable, '-B', str(ROOT / 'tools/debug_match_metrics.py'),
+                                    str(export), '--report-ordered-coverage-m', '10'],
+                                   capture_output=True, text=True, check=True)
+            self.assertIn('required_radius_m=0.00', debug.stdout)
+
+    def test_retry_policy_controls(self):
+        from tools.evaluate_shape_recovery import generated_cases, evaluate
+
+        for name, reference, recording, expected in generated_cases():
+            with self.subTest(case=name):
+                result = evaluate(reference, recording, 10.)
+                self.assertEqual(result['retry_eligible'], expected)
+                if name.startswith('retry'):
+                    self.assertAlmostEqual(result['distance_m'], 280., delta=.4)

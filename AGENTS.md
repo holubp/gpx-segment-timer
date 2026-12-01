@@ -160,3 +160,8 @@
 - Apply final envelope and DTW checks to the event-clipped interval. Preserve
   candidate ordering on ties and try the next passing discovery candidate when
   final validation fails. Report discovery and final DTW scores separately.
+- Keep ordered reference coverage reporting opt-in and observational. Evaluate
+  each reference independently on the actual matched interval.
+- The discovery DTW window threshold remains active as configured. Requiring
+  the same local threshold again after refinement is opt-in because it rejects
+  a manually validated loose-profile Automotodrom match.

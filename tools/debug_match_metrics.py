@@ -66,6 +66,36 @@ def _select_match_track(tracks: List[gpxpy.gpx.GPXTrack]) -> gpxpy.gpx.GPXTrack:
     return candidates[0]
 
 
+def _event_clipped_points(tracks, match_points):
+    """Use the selected crossing coordinates exported with the matched slice."""
+    if len(match_points) < 2:
+        return match_points, "raw slice"
+    points = list(match_points)
+    has_crossing = False
+    for name, index in (("start crossing", 0), ("finish crossing", -1)):
+        track = next((item for item in tracks if item.name == name), None)
+        if track is None:
+            continue
+        crossing = [point for segment in track.segments for point in segment.points]
+        if len(crossing) not in (1, 3) or any(
+                "trap midpoint" in (point.description or "") for point in crossing):
+            return match_points, "raw slice"
+        point = crossing[len(crossing) // 2]
+        points[index] = dict(lat=point.latitude, lon=point.longitude, time=point.time)
+        has_crossing = True
+    return points, "exported events" if has_crossing else "raw slice"
+
+
+def _report_coverage(mod, reference, points, radius, label):
+    if radius is None:
+        return
+    origin = reference[0]["lat"], reference[0]["lon"]
+    latitude = sum(point["lat"] for point in reference) / len(reference)
+    stations = mod.coverage_stations(reference, latitude, origin)
+    xy = mod._points_to_xy([(point["lat"], point["lon"]) for point in points], origin, latitude)
+    print(f"  ordered_coverage ({label}) {mod.format_coverage(mod.ordered_coverage(stations, xy, radius), radius)}")
+
+
 def _percentile(values: List[float], pct: float) -> Optional[float]:
     if not values:
         return None
@@ -210,28 +240,13 @@ def _compute_metrics(mod: Any,
         resample_count = mod.compute_resample_count(ref_points, args.target_spacing_m, args.resample_max)
     if resample_override:
         resample_count = resample_override
-    lat_scale_ref = ref_points[0]["lat"] if ref_points else 0.0
+    lat_scale_ref = sum(p["lat"] for p in ref_points) / len(ref_points)
     ref_resampled = mod.resample_points(ref_points, resample_count)
-    match_resampled = mod.resample_points(match_points, resample_count)
     ref_shape = mod.build_shape_sequence(ref_resampled, args.shape_mode, lat_scale_ref)
-    match_shape = mod.build_shape_sequence(match_resampled, args.shape_mode, lat_scale_ref)
     dtw_dist = mod.make_dtw_distance(args.dtw_penalty, args.dtw_penalty_scale_m, args.dtw_penalty_huber_k)
-    dtw_distance, path = mod.fastdtw(match_shape, ref_shape, dist=dtw_dist)
-    dtw_avg = dtw_distance / max(1, len(ref_shape))
-    dtw_window_max_avg = None
-    if args.dtw_window_m > 0 and path:
-        step_m = ref_distance / max(1, len(ref_shape) - 1)
-        window_steps = max(1, int(round(args.dtw_window_m / max(step_m, 1e-6))))
-        costs = [dtw_dist(match_shape[i], ref_shape[j]) for (i, j) in path]
-        if costs:
-            if len(costs) >= window_steps:
-                window_sum = sum(costs[:window_steps])
-                dtw_window_max_avg = window_sum / window_steps
-                for k in range(window_steps, len(costs)):
-                    window_sum += costs[k] - costs[k - window_steps]
-                    dtw_window_max_avg = max(dtw_window_max_avg, window_sum / window_steps)
-            else:
-                dtw_window_max_avg = sum(costs) / max(1, len(costs))
+    dtw_avg, dtw_window_max_avg = mod.score_shape_window(
+        match_points, ref_shape, ref_distance, resample_count, args.shape_mode,
+        lat_scale_ref, dtw_dist, args.dtw_window_m)
 
     if crossing_edge_window_pts_override is not None:
         print('Ignoring legacy crossing_edge_window_pts: using actual timestamp windows.', file=sys.stderr)
@@ -569,11 +584,13 @@ def main() -> None:
                         help="Endpoint refinement window for the start in meters.")
     parser.add_argument("--endpoint-window-end", type=float, default=10.0,
                         help="Endpoint refinement window for the end in meters.")
+    mod = _load_main_module()
+    parser.add_argument("--report-ordered-coverage-m", type=mod.coverage_radius,
+                        help="Report ordered reference coverage at this radius in meters (default off).")
     args = parser.parse_args()
     if not math.isfinite(args.crossing_window_max) or args.crossing_window_max < 0:
         parser.error('--crossing-window-max must be finite and nonnegative (meters).')
 
-    mod = _load_main_module()
     tracks = _load_tracks(args.match_gpx)
     ref_track = _select_reference_track(tracks)
     match_track = _select_match_track(tracks)
@@ -654,16 +671,18 @@ def main() -> None:
             else:
                 print("Recorded GPX provided but no seg_indices in log metrics; skipping recorded window.")
 
+    clipped_points, coverage_label = _event_clipped_points(tracks, match_points)
     base_metrics = _compute_metrics(
         mod,
         ref_points,
-        match_points,
+        clipped_points,
         args,
         resample_override=resample_override,
         crossing_edge_window_pts_override=crossing_edge_window_pts_override,
         crossing_L_override=crossing_L_override,
     )
-    _print_metrics("Reference (from GPX):", base_metrics)
+    _print_metrics(f"Reference (from GPX, {coverage_label}):", base_metrics)
+    _report_coverage(mod, ref_points, clipped_points, args.report_ordered_coverage_m, coverage_label)
 
     for ref_path in args.ref_segment:
         extra_ref = mod.load_gpx_points(ref_path)
@@ -705,6 +724,7 @@ def main() -> None:
         )
         print("")
         _print_metrics(override_label, metrics)
+        _report_coverage(mod, extra_ref, clipped_points, args.report_ordered_coverage_m, coverage_label)
         print("  delta_vs_gpx_ref:")
         if metrics["dtw_avg"] is not None and base_metrics["dtw_avg"] is not None:
             print(f"    dtw_avg_delta={metrics['dtw_avg'] - base_metrics['dtw_avg']:.3f}")

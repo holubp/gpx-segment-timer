@@ -33,6 +33,7 @@ import argparse
 import datetime
 import csv
 import logging
+import sys
 import bisect
 from collections import namedtuple
 from typing import List, Tuple, Dict, Optional, Any
@@ -41,6 +42,7 @@ import re
 import gpxpy
 from fastdtw import fastdtw
 from shape_spatial import PolylineIndex
+from shape_coverage import ordered_coverage
 
 OVERALL_BBOX_FACTOR = 3.33
 
@@ -1890,6 +1892,31 @@ def shape_boundary_seeds(points, anchor, normal, bbox, half_line_m, lat_scale):
         and not point_in_bbox(points[event["idx1"]], bbox)]
 
 
+def coverage_stations(ref_points, lat_scale_ref, origin):
+    length = compute_total_distance(ref_points)
+    count = math.ceil(length / 8.) + 1
+    if count < 2:
+        return []
+    coordinates = _points_to_xy(resample_points(ref_points, count), origin, lat_scale_ref)
+    return [(i * length / (count - 1), xy) for i, xy in enumerate(coordinates)]
+
+
+def format_coverage(report, radius):
+    def meters(value):
+        return "unavailable" if value is None else f"{value:.2f}"
+    return (f"probe_radius_m={meters(radius)} required_radius_m={meters(report.required_radius_m)} "
+            f"fits={report.fits} first_failed_m={meters(report.first_failed_m)} "
+            f"longest_failed_m={meters(report.longest_failed_m)} "
+            f"failed_start_m={meters(report.failed_start_m)} failed_end_m={meters(report.failed_end_m)}")
+
+
+def coverage_radius(value):
+    radius = float(value)
+    if not math.isfinite(radius) or radius < 0:
+        raise argparse.ArgumentTypeError("coverage radius must be finite and nonnegative")
+    return radius
+
+
 def score_shape_window(points, ref_shape, ref_distance_m, resample_count, shape_mode,
                        lat_scale_ref, distance_fn, dtw_window_m):
     """Measure whole-interval and worst local DTW using the existing path metric."""
@@ -2681,6 +2708,8 @@ def match_shape_part(recorded_points, rec_cum_dists, full_recording, offset,
     envelope_radius = args.envelope_max_m if args.envelope_max_m >= 0 else args.gps_error_m
     if args.strict_envelope_window_m > 0 and envelope_radius <= 0:
         envelope_radius = args.gps_error_m
+    coverage = (coverage_stations(ref_points, lat_scale_ref, ref_start_coords)
+                if args.report_ordered_coverage_m is not None else None)
     attempted = {}
     for run in ranked_runs:
         for start_idx, end_idx, dtw_avg, orig_start, orig_end in run:
@@ -3052,7 +3081,8 @@ def match_shape_part(recorded_points, rec_cum_dists, full_recording, offset,
                             lat_scale_ref, _DTW_DISTANCE_FN,
                             args.dtw_window_m if args.dtw_window_max_avg > 0 else 0.)
                         failure = ("DTW average" if score >= args.dtw_threshold else
-                                   "DTW window" if local is not None and local > args.dtw_window_max_avg else None)
+                                   "DTW window" if args.enforce_final_dtw_window and local is not None
+                                       and local > args.dtw_window_max_avg else None)
                         attempted[key] = ((score, local), failure)
                 _, failure = attempted[key]
                 if failure:
@@ -3198,6 +3228,13 @@ def match_shape_part(recorded_points, rec_cum_dists, full_recording, offset,
                     "start_crossing": start_crossing,
                     "end_crossing": end_crossing
                 }
+                if coverage is not None:
+                    radius = args.report_ordered_coverage_m
+                    clipped = shape_interval_points(recorded_points, interval)
+                    xy = [(point["lat"], point["lon"]) for point in clipped]
+                    report = ordered_coverage(coverage, _points_to_xy(xy, ref_start_coords, lat_scale_ref), radius)
+                    print(f"Ordered coverage for {seg_filename!r} [{final_start},{final_end}): "
+                          f"{format_coverage(report, radius)}", file=sys.stderr)
                 results.append(result)
                 logging.info("Segment %s: indices (%d, %d), ref_dist=%.2f m, detected_dist=%.2f m, dtw_avg=%.2f, time=%s, start_diff=%.2f m, end_diff=%.2f m",
                              seg_filename, final_start, final_end, ref_distance, detected_distance, dtw_avg, time_str, start_diff, end_diff)
@@ -3378,6 +3415,10 @@ def main() -> None:
                         help="If set, dumps per start-bbox run the candidate segments (after bbox filters) into GPX files. Use placeholders {ref}, {run}, {rs}, {re}, {n}.")
     parser.add_argument("--group-by-segment", action="store_true",
                         help="Group output by segment name; otherwise results are sorted by start index.")
+    parser.add_argument("--enforce-final-dtw-window", action="store_true",
+                        help="Also enforce the local DTW threshold after crossing refinement (default off).")
+    parser.add_argument("--report-ordered-coverage-m", type=coverage_radius,
+                        help="Report ordered reference coverage at this radius in meters (default off).")
     args = parser.parse_args()
     apply_matching_preset(args)
     if not math.isfinite(args.crossing_window_max) or args.crossing_window_max < 0:
