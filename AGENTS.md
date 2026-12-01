@@ -107,6 +107,8 @@
   - Refinement must not discard original same-reference DTW crossing events: restore the original candidate only when its observed ends strictly contain the refined observed ends, within the same caps and endpoint margins. Require forward fractional-sample order; use original sample boundaries only for unobserved ends. Do not widen caps or share/relabel candidate pools to recover missing events.
   - Keep the debug tool's crossing cap consistent with the matcher. Log meter limits with an explicit `_m` key; do not reinterpret old point-based log values as meters.
 
+- For shape discovery, a crossing can add its outer bracketing fix even when the inner fix is already in the endpoint box. Use interpolated distance for discovery. Apply the crossing cap from the outer bracket or a nearer in-box fix on the same edge. For final acceptance, keep both original and refined windows available when either fails a final gate. Evaluate passage edge fractions and the halfway position in along-track meters.
+
 ## Testing Guidelines
 - The test framework is driven by `tests/manifest.json` and executed via `tests/run_tests.py`.
 - Data layout:
@@ -156,5 +158,22 @@
 - New versions must be tested on reference data and verified that it does not compromise performance 
 
 ## Configuration & Data Tips
-- GPX inputs can contain multiple tracks/segments; the script flattens them into point lists.
+- GPX inputs can contain multiple tracks and segments. Shape matching and unmatched exports preserve explicit recording breaks while reporting global sample indices. Marker mode retains flattened recording semantics.
 - Use `--dump-candidates-gpx` to debug candidate selection and `--export-gpx` to inspect matches visually.
+
+## Shape interval measurements
+
+- Measure shape-mode distance and duration between the chosen crossing events.
+  Use the selected sample for each missing crossing. Keep the original crossing
+  brackets in the GPX export. Recalculate metrics whenever fallback changes the interval.
+- Include the recording's terminal sample in shape discovery. A finite line
+  crossing may seed discovery between sparse fixes. Compare ambiguous crossings
+  in forward order. Apply single passage only to eligible references.
+- Apply final envelope and DTW checks to the event-clipped interval. Preserve
+  candidate ordering on ties and try the next passing discovery candidate when
+  final validation fails. Report discovery and final DTW scores separately.
+- Keep ordered reference coverage reporting opt-in and observational. Evaluate
+  each reference independently on the actual matched interval.
+- The discovery DTW window threshold remains active as configured. Requiring
+  the same local threshold again after refinement is opt-in because it rejects
+  a manually validated loose-profile Automotodrom match.

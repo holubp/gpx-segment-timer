@@ -473,3 +473,41 @@ GNU GPL v3
 ## Author
 
 Petr Holub
+
+Shape-mode distance is measured between the selected start and finish events.
+If a crossing is unavailable, the corresponding selected sample supplies the
+boundary. GPX exports include the original points that bracket each crossing.
+
+Shape matching stays within each recorded GPX track segment. Unmatched exports
+also split at track segment boundaries.
+
+Shape discovery can use an interpolated crossing between two sparse fixes.
+When several crossings are plausible, direction and local shape help select a
+forward pair. The optional single-passage check applies to references with
+separate endpoint buffers and no self-intersections or required re-entries.
+It checks the order of buffer visits by distance along the recording,
+including when both crossings fall between the same two GPS fixes.
+
+The verbose trace shows discovery and final DTW scores separately. The table
+uses the final score. Shape acceptance checks the selected interval after
+crossing refinement. If the preferred boundary window fails a final check,
+the matcher tests the other window (original or refined) before trying the
+next candidate from the same start visit.
+Verbose gap statistics describe the longest recorded edge and the longest
+positive timestamp gap inside the matched window.
+
+Use `--report-ordered-coverage-m 10` to see whether a match visits the
+reference checkpoints in order within 10 m. The matcher reports this on
+stderr. The debug script accepts the same option and reports the result for
+each reference on the exported match interval. The report includes the
+smallest usable radius and the longest unsupported span along the reference.
+Coverage reporting is off by default and has no effect on match selection.
+
+The local DTW threshold applies during candidate discovery. Set
+`--enforce-final-dtw-window` to also apply it after crossing refinement.
+This extra gate is off by default. Check the final score in the verbose
+trace before enabling it with a tight threshold.
+
+When the debug coverage report is enabled, alternate-reference metrics use
+the same exported event interval. For other debug runs with the original
+recording, window extension stays within its GPX track segment.

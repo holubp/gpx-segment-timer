@@ -73,3 +73,12 @@ python3 tests/tools/generate_synthetic_data.py \
 - Exact matches pass; small deviations within tolerances are reported as "soft" mismatches.
 - Large deviations are reported as hard failures.
 - Use `--trace-diff` to print a normalized unified diff when trace files differ.
+
+## Benchmark shape matching
+
+Run the same inputs and preset against both revisions. The benchmark reports
+median elapsed and CPU times and checks stdout consistency within each run.
+
+```sh
+python3 tests/tools/benchmark_shape_matching.py --script ./gpx-segment-timer.py -r example.gpx -f segments --matching-preset loose --repeat 3
+```
