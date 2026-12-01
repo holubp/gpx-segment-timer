@@ -1555,30 +1555,6 @@ def point_in_bbox(point: Dict[str, Any], bbox: Tuple[float, float, float, float]
     min_lat, max_lat, min_lon, max_lon = bbox
     return (min_lat <= lat <= max_lat) and (min_lon <= lon <= max_lon)
 
-def refine_boundaries_using_warping_path(recorded_points: List[Dict[str, Any]],
-                         candidate_start: int,
-                         candidate_end: int,
-                         ref_resampled: List[Tuple[float, float]],
-                         resample_count: int,
-                         lat_scale_ref: float) -> Tuple[int, int]:
-    """
-    Use the DTW warping path from the candidate segment (resampled) to determine indices in recorded_points
-    that best align with the reference's start and end.
-    """
-    candidate_segment = recorded_points[candidate_start:candidate_end]
-    candidate_resampled = resample_points(candidate_segment, resample_count)
-    ref_xy = build_centered_xy(ref_resampled, lat_scale_ref)
-    cand_xy = build_centered_xy(candidate_resampled, lat_scale_ref)
-    _, path = fastdtw(cand_xy, ref_xy, dist=_DTW_DISTANCE_FN)
-    start_indices = [i for (i, j) in path if j == 0]
-    end_indices = [i for (i, j) in path if j == len(ref_resampled) - 1]
-    min_i = min(start_indices) if start_indices else 0
-    max_i = max(end_indices) if end_indices else len(candidate_resampled) - 1
-    candidate_length = candidate_end - candidate_start
-    refined_start = candidate_start + round(min_i * (candidate_length - 1) / (resample_count - 1))
-    refined_end = candidate_start + round(max_i * (candidate_length - 1) / (resample_count - 1)) + 1
-    return refined_start, refined_end
-
 def adjust_boundaries(recorded_points: List[Dict[str, Any]],
                       current_index: int,
                       ref_coord: Tuple[float, float],
@@ -2819,7 +2795,6 @@ def main() -> None:
         resample_count = args.resample_count
         if args.target_spacing_m > 0:
             resample_count = compute_resample_count(ref_points, args.target_spacing_m, args.resample_max)
-        current_ref_resampled = resample_points(ref_points, resample_count)
 
         if not shape_bounds_overlap(recorded_points, ref_points, lat_scale_ref, args.gps_error_m, seg_filename):
             logging.info("No matching segments found for reference '%s'.", seg_filename)
@@ -2893,10 +2868,8 @@ def main() -> None:
                 final_start, final_end = start_idx, end_idx
                 used_fallback = False
             else:
-                refined_start, refined_end = refine_boundaries_using_warping_path(
-                    recorded_points, start_idx, end_idx, current_ref_resampled, resample_count, lat_scale_ref)
                 grid_start, grid_end = refine_boundaries_iteratively(
-                        recorded_points, refined_start, refined_end,
+                        recorded_points, start_idx, end_idx,
                         ref_start_coords, ref_end_coords, ref_distance, rec_cum_dists,
                         iterative_window_start=args.iterative_window_start,
                         iterative_window_end=args.iterative_window_end,

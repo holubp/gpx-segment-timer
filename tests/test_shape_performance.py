@@ -29,3 +29,15 @@ class ShapePerformanceTests(unittest.TestCase):
             points = timer.load_gpx_points(str(ROOT / 'example.gpx'), stats_label='Recorded')
         self.assertEqual(len(points), 10115)
         self.assertEqual(parse.call_count, 1)
+
+    def test_alignment_is_not_repeated_before_grid(self):
+        from unittest.mock import patch
+        import sys
+
+        argv = ['timer', '-r', str(ROOT / 'tests/data/synthetic/match_noise/recorded.gpx'),
+                '-f', str(ROOT / 'segments')]
+        with patch.object(sys, 'argv', argv), \
+                patch.object(timer, 'output_results'), \
+                patch.object(timer, 'build_centered_xy', wraps=timer.build_centered_xy) as centered:
+            timer.main()
+        self.assertEqual(centered.call_count, 0)
