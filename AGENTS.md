@@ -157,3 +157,6 @@
 - Include the recording's terminal sample in shape discovery. A finite line
   crossing may seed discovery between sparse fixes. Compare ambiguous crossings
   in forward order. Apply single passage only to eligible references.
+- Apply final envelope and DTW checks to the event-clipped interval. Preserve
+  candidate ordering on ties and try the next passing discovery candidate when
+  final validation fails. Report discovery and final DTW scores separately.

@@ -78,3 +78,15 @@ class ShapeBoundaryTests(unittest.TestCase):
 
         self.assertTrue(timer.single_passage_eligible(points(range(0, 201, 5)), 20., .1))
         self.assertFalse(timer.single_passage_eligible(points([0, 100, 0, 100, 200]), 20., .1))
+
+    def test_final_scores_describe_clipped_interval(self):
+        rows = match([[-10, *range(0, 201, 5), 210]], range(0, 201, 5), '-v')
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0][12], '0.00')
+
+    def test_strict_envelope_on_final_window(self):
+        from test_shape_performance import timer
+
+        self.assertTrue(timer.envelope_window_failure(
+            [0., 0., 9., 9., 9., 0., 0.], [0., 5., 10., 15., 20., 25., 30.],
+            5., (2, 100.), 0, 15., .2))
