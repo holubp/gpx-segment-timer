@@ -39,6 +39,7 @@ import re
 
 import gpxpy
 from fastdtw import fastdtw
+from shape_spatial import PolylineIndex
 
 OVERALL_BBOX_FACTOR = 3.33
 
@@ -534,13 +535,14 @@ def compute_xtrack_stats(points: List[Dict[str, Any]],
                          lat_scale_ref: float,
                          start_idx: int,
                          end_idx: int,
-                         sample_max: int = 0) -> Tuple[Optional[float], Optional[float]]:
+                         sample_max: int = 0, *, ref_index=None) -> Tuple[Optional[float], Optional[float]]:
     if end_idx - start_idx < 2:
         return None, None
     ref_origin = (ref_points[0]["lat"], ref_points[0]["lon"])
     ref_poly_xy = _points_to_xy([(p["lat"], p["lon"]) for p in ref_points], ref_origin, lat_scale_ref)
     if not ref_poly_xy:
         return None, None
+    index = ref_index or PolylineIndex(ref_poly_xy)
     total_len = end_idx - start_idx
     step = 1
     if sample_max > 0 and total_len > sample_max:
@@ -549,7 +551,7 @@ def compute_xtrack_stats(points: List[Dict[str, Any]],
     for i in range(start_idx, end_idx, step):
         pt = points[i]
         px, py = _point_to_xy(pt["lat"], pt["lon"], ref_origin, lat_scale_ref)
-        dists.append(point_to_polyline_distance_xy(px, py, ref_poly_xy))
+        dists.append(index.distance(px, py))
     if not dists:
         return None, None
     dists.sort()
@@ -1801,6 +1803,17 @@ def refine_boundaries_with_endpoint_anchoring(recorded_points: List[Dict[str, An
                 best_j = j
     return best_i, best_j
 
+def shape_bounds_overlap(recorded_points, ref_points, lat_scale_ref, gps_error_m, ref_name):
+    rh_margin = max(0.0, gps_error_m)
+    ref_rhom = compute_rhomboid_extents(ref_points, lat_scale_ref, margin_m=rh_margin)
+    rec_rhom = compute_rhomboid_extents(recorded_points, lat_scale_ref, margin_m=rh_margin)
+    if ref_rhom and rec_rhom and not rhomboid_extents_overlap(ref_rhom, rec_rhom):
+        if logging.getLogger().isEnabledFor(logging.INFO):
+            logging.info("Skipping reference %s: no overlap with recorded track rhomboid bounds.", ref_name or "<ref>")
+        return False
+    return True
+
+
 def find_all_segment_matches(recorded_points: List[Dict[str, Any]],
                              ref_points: List[Dict[str, Any]],
                              candidate_margin: float,
@@ -1824,7 +1837,7 @@ def find_all_segment_matches(recorded_points: List[Dict[str, Any]],
                              prefilter_xtrack_samples: int = 80,
                              dump_pattern: Optional[str] = None,
                              ref_name: Optional[str] = None,
-                             rec_cum_dists: Optional[List[float]] = None) -> List[Tuple[int, int, float, int, int]]:
+                             rec_cum_dists: Optional[List[float]] = None, *, ref_index=None) -> List[Tuple[int, int, float, int, int]]:
     """
     Three-bbox candidate search with logging and pre-counting of DTW candidates.
     See docstring in patch description for details.
@@ -1837,12 +1850,7 @@ def find_all_segment_matches(recorded_points: List[Dict[str, Any]],
     ref_total_distance = compute_total_distance(ref_points)
     ref_resampled = resample_points(ref_points, resample_count)
     ref_shape = build_shape_sequence(ref_resampled, shape_mode, lat_scale_ref)
-    rh_margin = max(0.0, gps_error_m)
-    ref_rhom = compute_rhomboid_extents(ref_points, lat_scale_ref, margin_m=rh_margin)
-    rec_rhom = compute_rhomboid_extents(recorded_points, lat_scale_ref, margin_m=rh_margin)
-    if ref_rhom and rec_rhom and not rhomboid_extents_overlap(ref_rhom, rec_rhom):
-        if logging.getLogger().isEnabledFor(logging.INFO):
-            logging.info("Skipping reference %s: no overlap with recorded track rhomboid bounds.", ref_name or "<ref>")
+    if ref_index is None and not shape_bounds_overlap(recorded_points, ref_points, lat_scale_ref, gps_error_m, ref_name):
         return []
     ref_origin = (ref_points[0]["lat"], ref_points[0]["lon"])
     ref_poly_xy = _points_to_xy([(p["lat"], p["lon"]) for p in ref_points], ref_origin, lat_scale_ref)
@@ -1884,8 +1892,9 @@ def find_all_segment_matches(recorded_points: List[Dict[str, Any]],
             _point_to_xy(pt["lat"], pt["lon"], ref_origin, lat_scale_ref)
             for pt in recorded_points
         ]
+        index = ref_index or PolylineIndex(ref_poly_xy)
         for i, (px, py) in enumerate(rec_xy):
-            dist = point_to_polyline_distance_xy(px, py, ref_poly_xy)
+            dist = index.distance(px, py)
             dist_all.append(dist)
             off_all.append(1 if envelope_max_m > 0 and dist > envelope_max_m else 0)
             pref_off_all[i + 1] = pref_off_all[i] + off_all[-1]
@@ -2819,6 +2828,11 @@ def main() -> None:
             resample_count = compute_resample_count(ref_points, args.target_spacing_m, args.resample_max)
         current_ref_resampled = resample_points(ref_points, resample_count)
 
+        if not shape_bounds_overlap(recorded_points, ref_points, lat_scale_ref, args.gps_error_m, seg_filename):
+            logging.info("No matching segments found for reference '%s'.", seg_filename)
+            continue
+        ref_index = PolylineIndex(_points_to_xy(
+            [(p["lat"], p["lon"]) for p in ref_points], ref_start_coords, lat_scale_ref))
         matches = find_all_segment_matches(
             recorded_points,
             ref_points,
@@ -2843,7 +2857,8 @@ def main() -> None:
             prefilter_xtrack_samples=args.prefilter_xtrack_samples,
             dump_pattern=args.dump_candidates_gpx,
             ref_name=seg_filename,
-            rec_cum_dists=rec_cum_dists
+            rec_cum_dists=rec_cum_dists,
+            ref_index=ref_index,
         )
         if not matches:
             logging.info("No matching segments found for reference '%s'.", seg_filename)
@@ -3294,7 +3309,8 @@ def main() -> None:
                     continue
             if args.final_xtrack_p95_m > 0 or args.final_xtrack_max_m > 0:
                 p95, xmax = compute_xtrack_stats(
-                    recorded_points, ref_points, lat_scale_ref, final_start, final_end, sample_max=args.final_xtrack_samples
+                    recorded_points, ref_points, lat_scale_ref, final_start, final_end,
+                    sample_max=args.final_xtrack_samples, ref_index=ref_index
                 )
                 if p95 is not None and xmax is not None:
                     logging.info("Final xtrack for '%s': p95=%.2f m, max=%.2f m.",

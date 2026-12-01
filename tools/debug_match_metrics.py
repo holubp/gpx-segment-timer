@@ -23,7 +23,11 @@ def _load_main_module() -> Any:
     if spec is None or spec.loader is None:
         raise RuntimeError(f"Unable to load module from {module_path}")
     mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
+    sys.path.insert(0, repo_root)
+    try:
+        spec.loader.exec_module(mod)
+    finally:
+        sys.path.pop(0)
     return mod
 
 
