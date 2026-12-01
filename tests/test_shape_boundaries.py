@@ -90,3 +90,61 @@ class ShapeBoundaryTests(unittest.TestCase):
         self.assertTrue(timer.envelope_window_failure(
             [0., 0., 9., 9., 9., 0., 0.], [0., 5., 10., 15., 20., 25., 30.],
             5., (2, 100.), 0, 15., .2))
+
+    def test_interval_endpoints(self):
+        import datetime
+        from test_shape_performance import timer
+
+        now = datetime.datetime(2025, 1, 1, tzinfo=datetime.timezone.utc)
+        points = [{'lat': 0., 'lon': x / 111320, 'time': now} for x in (0, 20, 40)]
+        start = dict(idx0=0, idx1=1, fraction=.25, time=now)
+        finish = dict(idx0=0, idx1=1, fraction=.75, time=None)
+        interval = timer.shape_interval(points, [0., 20., 40.], 0, 3, start, finish)
+        self.assertEqual(interval.finish_m - interval.start_m, 10.)
+        self.assertEqual((interval.start, interval.end), (0, 2))
+        self.assertIsNone(interval.finish_time)
+        self.assertIsNone(timer.shape_interval(points, [0., 20., 40.], 0, 3, finish, start))
+
+    def test_grid_measures_to_last_included_sample(self):
+        from test_shape_performance import timer
+
+        points = [{'lat': 0., 'lon': x / 111320} for x in range(0, 161, 40)]
+        result = timer.refine_boundaries_iteratively(points, 0, 2, (0., 0.), (0., 0.),
+                                                    80., [0., 40., 80., 120., 160.], 0., 120., 0.)
+        self.assertEqual(result, (0, 3))
+
+    def test_next_valid_candidate_same_run(self):
+        import contextlib
+        import io
+        from unittest.mock import patch
+        from test_shape_performance import timer
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            refs = root / 'refs'
+            refs.mkdir()
+            line = list(range(0, 201, 5))
+            (refs / 'line.gpx').write_text(gpx([line]))
+            recording = root / 'recorded.gpx'
+            # The first window ends at the expected point but adds a retraced
+            # excursion beyond the reference beyond the strict envelope.
+            detour = line[:21] + list(range(105, 246, 5)) + list(range(240, 95, -5)) + line[21:]
+            recording.write_text(gpx([[*detour, *line]]))
+
+            def candidates(*args, ranked_runs, **kwargs):
+                first = 0, len(detour), .05, 0, len(detour)
+                second = len(detour), len(detour) + len(line), .1, len(detour), len(detour) + len(line)
+                ranked_runs.append([first, second])
+                return [first]
+
+            argv = ['timer', '-r', str(recording), '-f', str(refs),
+                    '--no-refinement', '--crossing-window-max', '0']
+            with patch.object(sys, 'argv', argv), \
+                    patch.object(timer, 'find_all_segment_matches', side_effect=candidates), \
+                    patch.object(timer, 'output_results') as output, \
+                    contextlib.redirect_stderr(io.StringIO()):
+                timer.main()
+            rows = output.call_args.args[0]
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(timer.event_position(rows[0]['start_crossing']), len(detour))
+            self.assertAlmostEqual(rows[0]['detected_distance'], 199.775, places=2)

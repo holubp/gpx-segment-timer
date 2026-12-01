@@ -66,11 +66,24 @@ class CoverageTests(unittest.TestCase):
             self.assertIn('required_radius_m=0.00', debug.stdout)
 
     def test_retry_policy_controls(self):
-        from tools.evaluate_shape_recovery import generated_cases, evaluate
+        from tools.evaluate_shape_recovery import generated_cases, evaluate, resample_timed_path
 
         for name, reference, recording, expected in generated_cases():
-            with self.subTest(case=name):
-                result = evaluate(reference, recording, 10.)
-                self.assertEqual(result['retry_eligible'], expected)
-                if name.startswith('retry'):
-                    self.assertAlmostEqual(result['distance_m'], 280., delta=.4)
+            for rate in ('1', '5', '10', '20', 'uneven'):
+                with self.subTest(case=name, rate=rate):
+                    result = evaluate(reference, resample_timed_path(recording, rate), 10.)
+                    self.assertEqual(result['retry_eligible'], expected)
+                    if name.startswith('retry'):
+                        self.assertAlmostEqual(result['distance_m'], 280., delta=.4)
+                        self.assertFalse(result['baseline_eligible'])
+
+    def test_trial_retains_overlapping_single_and_double_laps(self):
+        from tools.evaluate_shape_recovery import generated_cases, evaluate_pairs
+
+        cases = {name: (ref, rec) for name, ref, rec, _ in generated_cases()}
+        square, _ = cases['one-lap']
+        double, triple = cases['three-vs-two']
+        singles = evaluate_pairs(square, triple, 10.)
+        doubles = evaluate_pairs(double, triple, 10.)
+        self.assertEqual(len([row for row in singles if row['retry_eligible']]), 3)
+        self.assertEqual(len([row for row in doubles if row['retry_eligible']]), 2)

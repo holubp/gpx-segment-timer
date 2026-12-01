@@ -33,6 +33,15 @@ def generated_cases():
     yield 'three-vs-two', double, triple, False
 
 
+def resample_timed_path(recording, rate):
+    """Sample each one-second edge with uniform or alternating intervals."""
+    intervals = ((0., .1, .7) if rate == "uneven"
+                 else [index / int(rate) for index in range(int(rate))])
+    return [(x + fraction * (next_x - x), y + fraction * (next_y - y))
+            for (x, y), (next_x, next_y) in zip(recording, recording[1:])
+            for fraction in intervals] + [recording[-1]]
+
+
 def directed_departures(path, anchor, direction, radius):
     """Count forward departures through the start line within its corridor."""
     length = math.hypot(*direction)
@@ -77,12 +86,51 @@ def evaluate(reference, recording, radius):
                 max_recorded_deviation_m=outside, starts=repeats, reference_starts=expected_repeats)
 
 
+def evaluate_pairs(reference, recording, radius):
+    """Enumerate observed boundary pairs for each short generated recording."""
+    points = to_points(recording)
+    ref = to_points(reference)
+    cumulative = [0.]
+    for a, b in zip(points, points[1:]):
+        cumulative.append(cumulative[-1] + timer.haversine_distance(
+            (a["lat"], a["lon"]), (b["lat"], b["lon"])))
+
+    def events(end):
+        anchor_point = ref[-1 if end else 0]
+        neighbor = ref[-2 if end else 1]
+        anchor = anchor_point["lat"], anchor_point["lon"]
+        normal, latitude = timer.compute_line_normal(anchor, (neighbor["lat"], neighbor["lon"]))
+        found = timer.find_line_crossings(points, anchor, normal, 0, len(points), latitude, radius)
+        if end:
+            normal = -normal[0], -normal[1]
+        return timer.prefer_forward_crossings(points, found, anchor, normal, latitude)
+
+    rows = []
+    finish_events = events(True)
+    for start in events(False):
+        for finish in finish_events:
+            interval = timer.shape_interval(points, cumulative, 0, len(points), start, finish)
+            if interval is None:
+                continue
+            clipped = timer.shape_interval_points(points, interval)
+            vertices = [(point["lon"] * 111320, point["lat"] * 111320) for point in clipped]
+            rows.append(dict(start_position=interval.start_position, finish_position=interval.finish_position,
+                             **evaluate(reference, vertices, radius)))
+    return rows
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--generated', action='store_true', required=True)
     args = parser.parse_args()
     for name, reference, recording, expected in generated_cases():
-        print(json.dumps(dict(case=name, expected=expected, **evaluate(reference, recording, 10.))))
+        for rate in ('1', '5', '10', '20', 'uneven'):
+            samples = resample_timed_path(recording, rate)
+            result = evaluate(reference, samples, 10.)
+            pairs = evaluate_pairs(reference, samples, 10.)
+            print(json.dumps(dict(case=name, rate=rate, duration_s=len(recording) - 1,
+                                  expected=expected, candidate_pairs=len(pairs),
+                                  eligible_pairs=sum(pair["retry_eligible"] for pair in pairs), **result)))
 
 
 if __name__ == '__main__':
