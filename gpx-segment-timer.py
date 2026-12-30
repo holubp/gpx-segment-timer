@@ -2507,6 +2507,10 @@ def export_unmatched_segments(recorded_points: List[Dict[str, Any]],
         f.write(gpx.to_xml())
     logging.info("Exported unmatched segments to GPX file: %s", output_gpx)
 
+def format_elapsed_seconds(seconds: float) -> str:
+    """Round to milliseconds, keeping two decimal places for exact hundredths."""
+    return f"{seconds:.3f}".removesuffix("0")
+
 def output_results(results: List[Dict[str, Any]],
                    output_mode: str,
                    output_file: Optional[str],
@@ -2533,19 +2537,19 @@ def output_results(results: List[Dict[str, Any]],
         print("-" * 112)
         for res in results:
             time_seconds = res["time_seconds"] if res["time_seconds"] is not None else -1
-            print("{:<8} {:<35} {:>15.2f} {:>20.2f} {:>12.2f} {:>15}".format(
+            print("{:<8} {:<35} {:>15.2f} {:>20.2f} {:>12} {:>15}".format(
                 f"match{res['match_num']}",
                 res["segment"],
                 res["ref_distance"],
                 res["detected_distance"],
-                time_seconds,
+                format_elapsed_seconds(time_seconds),
                 res["time_str"] if res["time_str"] is not None else "N/A",
             ))
     elif output_mode == "stdout":
         print("{:<8} {:<25} {:>10} {:>10} {:>12} {:>12} {:>12} {:>12} {:>12} {:>10} {:>15} {:>20} {:>15} {:>12} {:>15} {:>25} {:>25} {:>18} {:>15}".format(*header))
         print("-" * 240)
         for res in results:
-            print("{:<8} {:<25} {:>10} {:>10} {:>12} {:>12} {:>12} {:>12} {:>12} {:>10} {:>15.2f} {:>20.2f} {:>15.2f} {:>12.2f} {:>15} {:>25} {:>25} {:>18.2f} {:>15.2f}".format(
+            print("{:<8} {:<25} {:>10} {:>10} {:>12} {:>12} {:>12} {:>12} {:>12} {:>10} {:>15.2f} {:>20.2f} {:>15.2f} {:>12} {:>15} {:>25} {:>25} {:>18.2f} {:>15.2f}".format(
                 f"match{res['match_num']}",
                 res["segment"],
                 res["start_index"],
@@ -2559,7 +2563,7 @@ def output_results(results: List[Dict[str, Any]],
                 res["ref_distance"],
                 res["detected_distance"],
                 res["dtw_avg"],
-                res["time_seconds"] if res["time_seconds"] is not None else -1,
+                format_elapsed_seconds(res["time_seconds"] if res["time_seconds"] is not None else -1),
                 res["time_str"] if res["time_str"] is not None else "N/A",
                 res["ref_start"],
                 res["ref_end"],
@@ -2587,7 +2591,7 @@ def output_results(results: List[Dict[str, Any]],
                     f"{res['ref_distance']:.2f}",
                     f"{res['detected_distance']:.2f}",
                     f"{res['dtw_avg']:.2f}",
-                    f"{res['time_seconds']:.2f}" if res["time_seconds"] is not None else "",
+                    format_elapsed_seconds(res["time_seconds"]) if res["time_seconds"] is not None else "",
                     res["time_str"] if res["time_str"] is not None else "",
                     res["ref_start"],
                     res["ref_end"],
@@ -2619,7 +2623,7 @@ def output_results(results: List[Dict[str, Any]],
                 float(f"{res['ref_distance']:.2f}"),
                 float(f"{res['detected_distance']:.2f}"),
                 float(f"{res['dtw_avg']:.2f}"),
-                float(f"{res['time_seconds']:.2f}") if res["time_seconds"] is not None else None,
+                float(format_elapsed_seconds(res["time_seconds"])) if res["time_seconds"] is not None else None,
                 res["time_str"] if res["time_str"] is not None else "",
                 res["ref_start"],
                 res["ref_end"],
