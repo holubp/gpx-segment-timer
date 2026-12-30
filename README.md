@@ -150,6 +150,10 @@ Circle crossings are interpolated on the edges between original recorded points.
 | `--dump-candidates-gpx` | Dump bbox-filtered candidates with placeholders `{ref}`, `{run}`, `{rs}`, `{re}`, `{n}` (default: off). |
 | `--group-by-segment` | Group output by segment name (default: off; default output sorted by start index). |
 
+`Time (s)` is rounded to the nearest millisecond. Terminal and CSV output
+keep two decimal places (`8.00`, `4.20`) and add a third when needed (`8.004`).
+XLSX stores the seconds as a number. `Time (H:M:S)` shows whole seconds.
+
 ### Matching / Refinement
 
 #### Methods Summary (defaults + tradeoffs)

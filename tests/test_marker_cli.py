@@ -1,4 +1,6 @@
 """End-to-end marker timing/export regressions (requires CLI dependencies)."""
+import csv
+import math
 import re
 import datetime
 import subprocess
@@ -75,6 +77,45 @@ class MarkerCliTests(unittest.TestCase):
                     self.assertEqual(len(rows),1,proc.stderr)
                     self.assertEqual(rows[0][-2],'80.00')
                     self.assertEqual(rows[0][3],'80.00')
+
+    def test_interpolated_milliseconds_reach_all_result_tables(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            refs = root / 'refs'
+            refs.mkdir()
+            scale = 6371000. * math.pi / 180.
+            (refs / 'circle.gpx').write_text(
+                '<gpx version="1.1" creator="test"><wpt lat="0" lon="0"><name>start</name></wpt>'
+                f'<wpt lat="0" lon="{100/scale}"><name>finish</name></wpt></gpx>')
+            recorded = root / 'recorded.gpx'
+            # The timed 80 m of this 140 m edge takes 14.007 * 80 / 140 = 8.004 s.
+            recorded.write_text(
+                '<gpx version="1.1" creator="test"><trk><trkseg>'
+                f'<trkpt lat="0" lon="{-20/scale}"><time>2025-01-01T00:00:00Z</time></trkpt>'
+                f'<trkpt lat="0" lon="{120/scale}"><time>2025-01-01T00:00:14.007Z</time></trkpt>'
+                '</trkseg></trk></gpx>')
+
+            def run(*options):
+                cmd = [sys.executable, '-B', 'gpx-segment-timer.py', '-r', recorded, '-f', refs, *options]
+                proc = subprocess.run(cmd, capture_output=True, text=True, cwd=Path(__file__).resolve().parents[1])
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                return proc.stdout
+
+            for options, column in (([], 4), (['-v'], 13)):
+                with self.subTest(stdout=options):
+                    row, = [line.split() for line in run(*options).splitlines() if line.startswith('match')]
+                    self.assertEqual(row[column], '8.004')
+            with self.subTest(output='csv'):
+                path = root / 'times.csv'
+                run('-o', 'csv', '-O', path)
+                with path.open(newline='', encoding='utf-8') as stream:
+                    self.assertEqual(next(csv.DictReader(stream))['Time (s)'], '8.004')
+            with self.subTest(output='xlsx'):
+                from openpyxl import load_workbook
+                path = root / 'times.xlsx'
+                run('-o', 'xlsx', '-O', path)
+                header, row = load_workbook(path).active.values
+                self.assertEqual(row[header.index('Time (s)')], 8.004)
 
     def test_single_edge_passage_at_recording_end_exports_and_prints(self):
         with tempfile.TemporaryDirectory() as directory:

@@ -84,7 +84,7 @@
 - Output stage formats results to stdout/CSV/XLSX and optionally exports matched/candidate GPX files.
   - Default stdout output must remain useful without `-v`/`--verbose`; verbose/debug modes may add diagnostic columns and logs, but should not be required to see matched segments.
   - Statistics include:
-    - Timing precision to 0.001s.
+    - Report `Time (s)` to 0.001s. Keep at least two decimal places in stdout and CSV, and store numeric seconds in XLSX.
     - Length precision to 0.1m.
     - Start/end indices and coordinates; if interpolation was used, include bracketing indices, interpolated coordinates, and indication that interpolation was used.
     - Relevant deviation metrics (shape/length).
